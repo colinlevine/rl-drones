@@ -61,6 +61,20 @@ pip install gymnasium stable-baselines3 mss python-uinput evdev pynput
 2. Navigate to: **Free Flight** > **Freestyle**
 3. Select any track (recommend starting with simple tracks)
 4. Configure camera: **FPV** mode recommended
+5. **CRITICAL: Set flight mode to Acro** (see below)
+
+### Flight Mode (IMPORTANT)
+
+DCL must be set to **Acro Mode** for correct physics:
+
+| DCL Mode | Throttle Behavior | Use for RL? |
+|----------|-------------------|-------------|
+| Arcade | Altitude-assisted | No |
+| GPS | Stabilized + altitude hold | No |
+| Angle | Stabilized | No |
+| **Acro** | **Absolute thrust, full manual** | **Yes** |
+
+Other modes add stabilization assist that will confuse the agent. The RL policy must learn raw control.
 
 ### Controller Binding
 
@@ -81,17 +95,54 @@ For consistent frame capture:
 
 ## Running Training
 
+### Pre-Flight Checklist
+
+Before starting training, verify:
+
+```bash
+# 1. uinput access
+ls -la /dev/uinput
+# Should show: crw-rw---- 1 root uinput ...
+
+# 2. User in uinput group
+groups | grep uinput
+
+# 3. wmctrl installed
+which wmctrl
+
+# 4. Phase 1 checkpoint exists
+ls checkpoints/best_model_v2.pt
+
+# 5. DCL is running in Freestyle + Acro mode
+wmctrl -l | grep -i dcl
+```
+
+### Resolution Handling
+
+The RL environment automatically handles resolution conversion:
+```
+DCL window (any resolution) → mss capture → resize to 384×384 → model inference
+```
+No manual configuration needed. Run DCL at any resolution (1080p recommended for performance).
+
 ### Quick Start
 
 ```bash
-# Ensure DCL is running in Freestyle mode first!
-python scripts/train_rl.py
+# Ensure DCL is running in Freestyle + Acro mode first!
+python scripts/train_rl.py --checkpoint checkpoints/best_model_v2.pt
 ```
 
-### Training with Custom Config
+### Training with Options
 
 ```bash
-python scripts/train_rl.py --timesteps 500000 --checkpoint checkpoints/best_model.pt
+# Custom timesteps and checkpoint
+python scripts/train_rl.py --timesteps 500000 --checkpoint checkpoints/best_model_v2.pt
+
+# Resume from previous run
+python scripts/train_rl.py --resume checkpoints/rl_checkpoints/ppo_drone_100000_steps.zip
+
+# Verbose logging (shows gate passes, curriculum changes)
+python scripts/train_rl.py --checkpoint checkpoints/best_model_v2.pt -v
 ```
 
 ### Training Time Tracking
@@ -254,6 +305,7 @@ Use this if the drone behaves unexpectedly or you need to regain manual control.
 
 | Script | Description |
 |--------|-------------|
-| `scripts/train_rl.py` | PPO training with time tracking |
+| `scripts/train_rl.py` | PPO training with time tracking and curriculum |
 | `scripts/eval_rl.py` | Deterministic evaluation with torch.compile + BF16 |
-| `scripts/export_onnx.py` | ONNX export with `--validate` for PyTorch/ONNX comparison |
+
+For deployment (ONNX export, TensorRT, real drone), see the main README.

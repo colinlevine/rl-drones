@@ -456,6 +456,77 @@ env.set_curriculum_stage(2)
 
 ---
 
+## Deployment
+
+### Resolution Handling
+
+The RL environment automatically handles resolution conversion:
+```
+DCL window (any resolution) → mss capture → resize to 384×384 → model
+```
+No manual configuration needed. The `obs_builders_v2.py` captures the DCL window at native resolution and resizes using bilinear interpolation.
+
+### ONNX Export
+
+Export the trained perception backbone to ONNX:
+```bash
+python scripts/export_onnx.py \
+    --checkpoint checkpoints/best_model.pt \
+    --validate \
+    --benchmark
+```
+
+This validates PyTorch vs ONNX output consistency and benchmarks inference speed.
+
+### TensorRT Compilation
+
+Convert ONNX to TensorRT for deployment on Jetson/Orin:
+```bash
+# On target device (Jetson Orin NX)
+/usr/src/tensorrt/bin/trtexec \
+    --onnx=backbone.onnx \
+    --saveEngine=backbone.trt \
+    --fp16 \
+    --workspace=1024
+
+# With INT8 quantization (requires calibration data)
+/usr/src/tensorrt/bin/trtexec \
+    --onnx=backbone.onnx \
+    --saveEngine=backbone_int8.trt \
+    --int8 \
+    --calib=calibration_cache.txt
+```
+
+### Real Drone Deployment
+
+**Important:** Undistort camera images before inference.
+
+The RL policy was trained on clean DCL renders (no lens distortion). Real cameras have barrel distortion that must be corrected:
+
+```python
+import cv2
+
+# Load calibration (from camera calibration procedure)
+camera_matrix = np.load("calibration/camera_matrix.npy")
+dist_coeffs = np.load("calibration/dist_coeffs.npy")
+
+# Precompute undistort maps (do once at startup)
+h, w = 1080, 1920
+map1, map2 = cv2.initUndistortRectifyMap(
+    camera_matrix, dist_coeffs, None, camera_matrix, (w, h), cv2.CV_32FC1
+)
+
+# In inference loop (~0.3ms on Orin)
+frame_undistorted = cv2.remap(frame, map1, map2, cv2.INTER_LINEAR)
+```
+
+**Deployment pipeline:**
+```
+Camera → Undistort → Resize 384×384 → TensorRT inference → Policy → Flight controller
+```
+
+---
+
 ## References
 
 - [EPro-PnP-v2](https://github.com/tjiiv-cprg/EPro-PnP-v2) - Differentiable PnP

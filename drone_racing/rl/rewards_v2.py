@@ -294,7 +294,7 @@ class RacingRewardV2:
         gate_passed = is_aligned and was_close and crossed_gate
 
         if gate_passed:
-            logger.debug(
+            logger.info(
                 f"Gate pass detected: prev_tz={prev_tz:.3f}, tz={tz:.3f}, "
                 f"tx={tx:.3f}, ty={ty:.3f}"
             )

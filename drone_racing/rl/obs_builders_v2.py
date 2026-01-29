@@ -138,6 +138,9 @@ class PerceptionObsBuilderV2:
         self.pose_history: deque[np.ndarray] = deque(maxlen=velocity_history_len)
         self.timestamp_history: deque[float] = deque(maxlen=velocity_history_len)
 
+        # Cache last corners for reward function (V2 SOTA reward needs corner positions)
+        self._last_corners: np.ndarray | None = None  # [4, 2] in [-1, 1]
+
         # Precompute normalization tensors (ImageNet stats)
         self._mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(
             1, 3, 1, 1
@@ -318,6 +321,12 @@ class PerceptionObsBuilderV2:
         corner_conf = outputs["corner_conf"].squeeze(0).cpu().numpy()
         latent = outputs["latent"].squeeze(0).cpu().numpy()
 
+        # Cache corners for reward function (normalized to [-1, 1])
+        # Corner head outputs [0, 1] via soft-argmax (see corner_head.py)
+        # Convert: 0 -> -1, 0.5 -> 0, 1 -> +1
+        corners = outputs["corners"].squeeze(0).cpu().numpy()
+        self._last_corners = corners * 2.0 - 1.0  # [0,1] -> [-1,1]
+
         # Update pose history
         self.pose_history.append(pose)
         self.timestamp_history.append(timestamp)
@@ -358,10 +367,20 @@ class PerceptionObsBuilderV2:
             # Return zeros on capture failure
             return np.zeros(HYBRID_STATE_DIM, dtype=np.float32)
 
+    @property
+    def last_corners(self) -> np.ndarray | None:
+        """Get last detected corners [4, 2] in [-1, 1] for reward function.
+
+        Returns:
+            Corner positions or None if no observation has been taken yet.
+        """
+        return self._last_corners
+
     def reset(self) -> None:
         """Reset pose/velocity history on episode reset."""
         self.pose_history.clear()
         self.timestamp_history.clear()
+        self._last_corners = None
         logger.debug("V2 obs builder reset")
 
     def close(self) -> None:

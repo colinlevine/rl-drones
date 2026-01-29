@@ -19,6 +19,7 @@ from .env import DroneRacingEnv, make_env, make_env_v2
 from .obs_builders import PerceptionObsBuilder, TOTAL_OBS_DIM
 from .obs_builders_v2 import PerceptionObsBuilderV2, TOTAL_OBS_DIM_V2
 from .rewards import RacingReward
+from .rewards_v2 import RacingRewardV2
 from .state_setters import DCLResetter
 from .terminal_conditions import EndCondition
 from .mhc_policy import (
@@ -59,6 +60,7 @@ __all__ = [
     # Components
     "LinuxGamepadHandler",
     "RacingReward",
+    "RacingRewardV2",
     "DCLResetter",
     "EndCondition",
 ]

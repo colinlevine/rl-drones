@@ -28,6 +28,7 @@ from .actions import LinuxGamepadHandler
 from .obs_builders import PerceptionObsBuilder, TOTAL_OBS_DIM
 from .obs_builders_v2 import PerceptionObsBuilderV2, TOTAL_OBS_DIM_V2
 from .rewards import RacingReward
+from .rewards_v2 import RacingRewardV2
 from .state_setters import DCLResetter
 from .terminal_conditions import EndCondition
 
@@ -88,6 +89,14 @@ class DroneRacingEnv(gym.Env):
         reset_cooldown: float = 2.0,
         # V2 architecture mode
         use_v2: bool = False,
+        # V2 Reward parameters (SOTA reward function)
+        hinge_threshold: float = 0.8,
+        hinge_lambda: float = 2.0,
+        hinge_k: float = 5.0,
+        progress_scale: float = 1.0,
+        smooth_lambda: float = 0.1,
+        v2_gate_reward: float = 20.0,
+        v2_crash_penalty: float = -100.0,
     ):
         """Initialize drone racing environment.
 
@@ -134,13 +143,22 @@ class DroneRacingEnv(gym.Env):
             "directional_scale": directional_scale,
             "velocity_scale": velocity_scale,
         }
+        self._reward_params_v2 = {
+            "hinge_threshold": hinge_threshold,
+            "hinge_lambda": hinge_lambda,
+            "hinge_k": hinge_k,
+            "progress_scale": progress_scale,
+            "smooth_lambda": smooth_lambda,
+            "gate_reward": v2_gate_reward,
+            "crash_penalty": v2_crash_penalty,
+        }
         self._timeout_seconds = timeout_seconds
         self._reset_cooldown = reset_cooldown
 
         # Components (lazy initialized)
         self._obs_builder: PerceptionObsBuilder | PerceptionObsBuilderV2 | None = None
         self._gamepad: LinuxGamepadHandler | None = None
-        self._reward: RacingReward | None = None
+        self._reward: RacingReward | RacingRewardV2 | None = None
         self._terminal: EndCondition | None = None
         self._resetter: DCLResetter | None = None
 
@@ -187,8 +205,12 @@ class DroneRacingEnv(gym.Env):
             logger.error("Training will not work without gamepad access.")
             raise
 
-        # Initialize reward function
-        self._reward = RacingReward(**self._reward_params)
+        # Initialize reward function based on architecture version
+        if self._use_v2:
+            self._reward = RacingRewardV2(**self._reward_params_v2)
+            logger.info("Using V2 SOTA reward function")
+        else:
+            self._reward = RacingReward(**self._reward_params)
 
         # Initialize terminal condition
         self._terminal = EndCondition(timeout_seconds=self._timeout_seconds)
@@ -321,11 +343,21 @@ class DroneRacingEnv(gym.Env):
         is_crashed = term_info.get("crash", False)
 
         # Compute reward
-        reward, reward_info = self._reward.compute(
-            self._current_obs,
-            action,
-            is_crashed=is_crashed,
-        )
+        if self._use_v2:
+            # V2: Pass cached corners to SOTA reward function
+            corners = self._obs_builder.last_corners
+            reward, reward_info = self._reward.compute(
+                self._current_obs,
+                action,
+                corners=corners,
+                is_crashed=is_crashed,
+            )
+        else:
+            reward, reward_info = self._reward.compute(
+                self._current_obs,
+                action,
+                is_crashed=is_crashed,
+            )
 
         # Update gate pass in terminal condition if detected
         if reward_info.get("gate", 0) > 0:
@@ -398,6 +430,82 @@ class DroneRacingEnv(gym.Env):
     def get_gamepad(self) -> LinuxGamepadHandler | None:
         """Get gamepad handler for diagnostics."""
         return self._gamepad
+
+    def set_curriculum_stage(self, stage: int) -> None:
+        """Update curriculum parameters based on training stage.
+
+        Only applies to V2 mode with RacingRewardV2.
+
+        Stage 1 (Discovery): Gates 2.0x, v_max=5m/s, hinge=0.75
+        Stage 2 (Refinement): Gates 1.5x, v_max=10m/s, hinge=0.85
+        Stage 3 (High Speed): Gates 1.0x, v_max=20m/s, hinge=0.90
+
+        Args:
+            stage: Curriculum stage (1, 2, or 3)
+        """
+        if not self._use_v2:
+            logger.warning("Curriculum only supported in V2 mode")
+            return
+
+        if self._reward is None:
+            logger.warning("Reward function not initialized")
+            return
+
+        self._reward.curriculum_stage = stage
+
+        if stage == 1:
+            self._reward.set_curriculum_params(
+                gate_scale=2.0,
+                velocity_max=5.0,
+                hinge_threshold=0.75,
+            )
+        elif stage == 2:
+            self._reward.set_curriculum_params(
+                gate_scale=1.5,
+                velocity_max=10.0,
+                hinge_threshold=0.85,
+            )
+        else:  # stage 3
+            self._reward.set_curriculum_params(
+                gate_scale=1.0,
+                velocity_max=20.0,
+                hinge_threshold=0.90,
+            )
+
+        logger.info(f"Curriculum stage set to {stage}")
+
+    def update_curriculum(self, success_rate: float) -> None:
+        """Adaptively update curriculum based on success rate.
+
+        If success_rate > 0.8: advance to next stage.
+
+        Args:
+            success_rate: Recent success rate (0.0 to 1.0)
+        """
+        if not self._use_v2:
+            return
+
+        if self._reward is None:
+            return
+
+        if success_rate > 0.8:
+            current = self._reward.curriculum_stage
+            if current < 3:
+                self.set_curriculum_stage(current + 1)
+                logger.info(
+                    f"Curriculum advanced: stage {current} -> {current + 1} "
+                    f"(success_rate={success_rate:.2f})"
+                )
+
+    def get_curriculum_stage(self) -> int:
+        """Get current curriculum stage.
+
+        Returns:
+            Current stage (1-3), or 0 if not in V2 mode.
+        """
+        if not self._use_v2 or self._reward is None:
+            return 0
+        return self._reward.curriculum_stage
 
 
 def make_env(

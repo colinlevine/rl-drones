@@ -99,6 +99,36 @@ rl:
   # Environment
   use_v2: true  # Use V2 architecture (150D hybrid state)
 
+# V2 SOTA Reward Function (used when rl.use_v2=true)
+reward_v2:
+  # Hinge Perception Penalty - penalize corners near screen edges
+  hinge_threshold: 0.8  # d_max threshold in image coords [-1, 1]
+  hinge_lambda: 2.0     # Hinge penalty scaling factor
+  hinge_k: 5.0          # Exponential steepness
+
+  # Potential-Based Progress Reward
+  progress_scale: 1.0   # Potential difference scaling
+
+  # Hardware Smoothness Penalty - prevent ESC-damaging oscillations
+  smooth_lambda: 0.1    # Smoothness penalty scaling
+
+  # Sparse Rewards
+  gate_reward: 20.0     # Reward for gate traversal
+  crash_penalty: -100.0 # Penalty for crash
+
+  # Curriculum Learning (initial values for Stage 1)
+  gate_scale: 2.0       # Gate width multiplier (1.0 = normal)
+  velocity_max: 5.0     # m/s limit
+
+  # Gate Pass Detection
+  gate_pass_z_threshold: 0.5   # Forward distance threshold
+  gate_pass_xy_threshold: 0.3  # Lateral alignment threshold
+
+# Curriculum Stages Reference:
+# Stage 1 (Discovery): gate_scale=2.0, velocity_max=5m/s, hinge_threshold=0.75
+# Stage 2 (Refinement): gate_scale=1.5, velocity_max=10m/s, hinge_threshold=0.85
+# Stage 3 (High Speed): gate_scale=1.0, velocity_max=20m/s, hinge_threshold=0.90
+
 # Synchronization
 sync:
   tolerance_ms: 10.0  # Max time difference for image-pose pairing

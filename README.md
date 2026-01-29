@@ -164,7 +164,9 @@ ai-drone/
 │   └── rl/
 │       ├── env.py             # Gymnasium env (V1/V2 modes)
 │       ├── obs_builders.py    # V1: 2080D stacked
-│       ├── obs_builders_v2.py # V2: 150D hybrid
+│       ├── obs_builders_v2.py # V2: 150D hybrid + corner caching
+│       ├── rewards.py         # V1: Basic reward function
+│       ├── rewards_v2.py      # V2: SOTA reward (hinge, progress, smoothness)
 │       ├── mhc_policy.py      # mHC policy network
 │       ├── custom_policy.py   # SB3 policy wrapper
 │       └── ...
@@ -366,6 +368,49 @@ torch.onnx.export(policy, torch.randn(1, 150), "policy.onnx", opset_version=18)
 
 **Note:** ONNX export requires `use_unrolled_sinkhorn=True` to avoid dynamic control flow. The unrolled version explicitly unrolls the 3 Sinkhorn iterations for TensorRT compatibility.
 
+### RL Environment
+
+The `DroneRacingEnv` is a Gymnasium environment that interfaces with DCL (Drone Champions League) running via Steam/Proton. It captures screen frames, runs perception inference, and sends control commands via a virtual gamepad.
+
+**V2 Mode (150D hybrid state):**
+```python
+from drone_racing.rl import make_env_v2
+
+env = make_env_v2(checkpoint_path="checkpoints/best_model_v2.pt")
+obs, info = env.reset()  # obs.shape = (150,)
+obs, reward, term, trunc, info = env.step(action)  # action.shape = (4,)
+```
+
+**SOTA Reward Function (V2):**
+
+The `RacingRewardV2` combines 5 components designed to beat MonoRace:
+
+| Component | Formula | Purpose |
+|-----------|---------|---------|
+| **Hinge Penalty** | `-λ·exp(k·(d_max - threshold))` | Keep corners away from PnP failure edges |
+| **Progress** | `φ(s_t) - φ(s_{t-1})` where φ = -tz | Reward momentum toward gate |
+| **Smoothness** | `-λ·Σ(aₜ - aₜ₋₁)²` | Prevent ESC-damaging oscillations |
+| **Gate Pass** | `+20` (sparse) | Successful traversal |
+| **Crash** | `-100` (sparse) | Collision penalty |
+
+**Curriculum Learning:**
+
+Three-stage curriculum with automatic progression when success_rate > 80%:
+
+| Stage | Gate Scale | v_max | Hinge Threshold | Goal |
+|-------|------------|-------|-----------------|------|
+| 1 (Discovery) | 2.0x | 5 m/s | 0.75 | Learn "looking at gate" = state data |
+| 2 (Refinement) | 1.5x | 10 m/s | 0.85 | Banking and faster racing lines |
+| 3 (High Speed) | 1.0x | 20 m/s | 0.90 | Aggressive banking at lens edge |
+
+```python
+# Manual curriculum control
+env.set_curriculum_stage(2)
+
+# Automatic progression
+env.update_curriculum(success_rate=0.85)  # Advances if > 0.8
+```
+
 ### Hybrid State Breakdown (150D)
 
 | Component | Dimensions | Description |
@@ -413,8 +458,16 @@ torch.onnx.export(policy, torch.randn(1, 150), "policy.onnx", opset_version=18)
 - [ ] PPO training loop runs
 - [ ] Stream weights interpretable
 
+### V2 Reward Function
+- [x] Hinge penalty: 0 when corners < 0.8, exponential when ≥ 0.8
+- [x] Progress reward: positive when approaching gate (tz decreasing)
+- [x] Smoothness penalty: higher for larger action changes
+- [x] Corner caching: obs_builder.last_corners populated after get_observation()
+- [ ] Curriculum stages update correctly
+
 ### End-to-End
 - [ ] V2 env produces 150D observations
+- [ ] V2 env passes corners to reward function
 - [ ] mHC policy integrates with SB3
 - [ ] Agent navigates first gate
 - [ ] Comparison vs MonoRace baseline

@@ -5,24 +5,14 @@ V1 (Legacy):
     - train_perception: V1 training entry point
 
 V2 (Modern Hybrid):
-    - PerceptionTrainerV2: ConvNeXt-Nano + corners + EPro-PnP training
-    - train_perception_v2: V2 training entry point
-    - V2TrainingConfig: V2 training configuration
+    - Training logic is in notebooks/03_train_phase1.ipynb
+    - Uses PerceptionModelV2 with 4-corner detection + EPro-PnP
 """
 
 from .phase1_perception import PerceptionTrainer, train_perception
-from .phase1_perception_v2 import (
-    PerceptionTrainerV2,
-    train_perception_v2,
-    V2TrainingConfig,
-)
 
 __all__ = [
     # V1 (legacy)
     "PerceptionTrainer",
     "train_perception",
-    # V2 (modern)
-    "PerceptionTrainerV2",
-    "train_perception_v2",
-    "V2TrainingConfig",
 ]

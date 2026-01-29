@@ -264,8 +264,11 @@ class TIIRacingDataset(DroneDataset):
         image = self._load_image(image_path)
         image = self._apply_transform(image)
 
-        # Get timestamp
-        timestamp = int(self._timestamps[seq_name][curr_idx] * 1e9)  # Convert to ns
+        # Get timestamp (convert to ns only if needed)
+        ts = self._timestamps[seq_name][curr_idx]
+        if ts < 1e12:  # Likely in seconds
+            ts = ts * 1e9
+        timestamp = int(ts)
 
         # Load gate label if available
         gate_centroid = None

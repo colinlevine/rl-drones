@@ -40,10 +40,17 @@ EUROC_PACKAGE = {
 }
 
 # UZH-FPV dataset URLs with expected file sizes
+# All sequences with public ground truth from http://rpg.ifi.uzh.ch/uzh-fpv.html
 UZH_FPV_SEQUENCES = {
+    # Indoor Forward sequences
     "indoor_forward_3": {
         "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_forward_3_snapdragon_with_gt.zip",
         "expected_size_mb": 842.8,
+        "calib_type": "indoor_forward",
+    },
+    "indoor_forward_5": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_forward_5_snapdragon_with_gt.zip",
+        "expected_size_mb": 1331.2,  # 1.3GB
         "calib_type": "indoor_forward",
     },
     "indoor_forward_6": {
@@ -51,16 +58,69 @@ UZH_FPV_SEQUENCES = {
         "expected_size_mb": 605.3,
         "calib_type": "indoor_forward",
     },
+    "indoor_forward_7": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_forward_7_snapdragon_with_gt.zip",
+        "expected_size_mb": 964.1,
+        "calib_type": "indoor_forward",
+    },
+    "indoor_forward_9": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_forward_9_snapdragon_with_gt.zip",
+        "expected_size_mb": 627.0,
+        "calib_type": "indoor_forward",
+    },
+    "indoor_forward_10": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_forward_10_snapdragon_with_gt.zip",
+        "expected_size_mb": 678.7,
+        "calib_type": "indoor_forward",
+    },
+    # Indoor 45 sequences
     "indoor_45_2": {
         "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_45_2_snapdragon_with_gt.zip",
         "expected_size_mb": 643.5,
         "calib_type": "indoor_45",
     },
+    "indoor_45_4": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_45_4_snapdragon_with_gt.zip",
+        "expected_size_mb": 607.8,
+        "calib_type": "indoor_45",
+    },
+    "indoor_45_9": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_45_9_snapdragon_with_gt.zip",
+        "expected_size_mb": 664.0,
+        "calib_type": "indoor_45",
+    },
+    "indoor_45_12": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_45_12_snapdragon_with_gt.zip",
+        "expected_size_mb": 648.6,
+        "calib_type": "indoor_45",
+    },
+    "indoor_45_13": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_45_13_snapdragon_with_gt.zip",
+        "expected_size_mb": 534.9,
+        "calib_type": "indoor_45",
+    },
+    "indoor_45_14": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/indoor_45_14_snapdragon_with_gt.zip",
+        "expected_size_mb": 543.8,
+        "calib_type": "indoor_45",
+    },
+    # Outdoor Forward sequences
     "outdoor_forward_1": {
         "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/outdoor_forward_1_snapdragon_with_gt.zip",
         "expected_size_mb": 664.8,
         "calib_type": "outdoor_forward",
     },
+    "outdoor_forward_3": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/outdoor_forward_3_snapdragon_with_gt.zip",
+        "expected_size_mb": 1126.4,  # 1.1GB
+        "calib_type": "outdoor_forward",
+    },
+    "outdoor_forward_5": {
+        "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/outdoor_forward_5_snapdragon_with_gt.zip",
+        "expected_size_mb": 729.6,
+        "calib_type": "outdoor_forward",
+    },
+    # Outdoor 45 sequences
     "outdoor_45_1": {
         "url": "http://rpg.ifi.uzh.ch/datasets/uzh-fpv/outdoor_45_1_snapdragon_with_gt.zip",
         "expected_size_mb": 723.3,

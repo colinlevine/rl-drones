@@ -158,17 +158,17 @@ def collate_drone_samples(samples: list[DroneSample]) -> dict[str, torch.Tensor]
     batch = {
         "image": torch.stack([s.image for s in samples]),
         "delta_pose": torch.stack([s.delta_pose for s in samples]),
-        "timestamp": torch.tensor([s.timestamp for s in samples]),
+        "timestamp": torch.tensor([s.timestamp for s in samples], dtype=torch.int64),
     }
 
-    # Handle optional fields
-    if samples[0].next_image is not None:
+    # Handle optional fields (only include if ALL samples have the field)
+    if all(s.next_image is not None for s in samples):
         batch["next_image"] = torch.stack([s.next_image for s in samples])
 
-    if samples[0].pose is not None:
+    if all(s.pose is not None for s in samples):
         batch["pose"] = torch.stack([s.pose for s in samples])
 
-    if samples[0].imu is not None:
+    if all(s.imu is not None for s in samples):
         batch["imu"] = torch.stack([s.imu for s in samples])
 
     # Gate detection fields (for multi-task learning)

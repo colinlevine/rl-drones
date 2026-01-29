@@ -168,6 +168,7 @@ class DroneRacingEnv(gym.Env):
         self._step_count = 0
         self._episode_count = 0
         self._total_reward = 0.0
+        self._gates_passed_episode = 0
 
         logger.info("DroneRacingEnv created (components not yet initialized)")
 
@@ -274,6 +275,7 @@ class DroneRacingEnv(gym.Env):
         self._step_count = 0
         self._episode_count += 1
         self._total_reward = 0.0
+        self._gates_passed_episode = 0
 
         info = {
             "episode": self._episode_count,
@@ -360,7 +362,9 @@ class DroneRacingEnv(gym.Env):
             )
 
         # Update gate pass in terminal condition if detected
-        if reward_info.get("gate", 0) > 0:
+        gate_passed = reward_info.get("gate", 0) > 0
+        if gate_passed:
+            self._gates_passed_episode += 1
             self._terminal.on_gate_passed()
             # Re-check terminal conditions with gate pass
             terminated, truncated, term_info = self._terminal.check(
@@ -377,6 +381,8 @@ class DroneRacingEnv(gym.Env):
             "step": self._step_count,
             "episode_reward": self._total_reward,
             "episode_time": self._terminal.get_episode_time(),
+            "gate_passed": gate_passed,
+            "gates_passed": self._gates_passed_episode,
             **reward_info,
             **term_info,
         }
@@ -436,12 +442,13 @@ class DroneRacingEnv(gym.Env):
 
         Only applies to V2 mode with RacingRewardV2.
 
-        Stage 1 (Discovery): Gates 2.0x, v_max=5m/s, hinge=0.75
-        Stage 2 (Refinement): Gates 1.5x, v_max=10m/s, hinge=0.85
-        Stage 3 (High Speed): Gates 1.0x, v_max=20m/s, hinge=0.90
+        Stage 1 (Discovery): v_max=10m/s, hinge=0.75 - learn to look at gates
+        Stage 2 (Refinement): v_max=15m/s, hinge=0.85 - moderate banking
+        Stage 3 (High Speed): v_max=20m/s, hinge=0.90 - near race pace
+        Stage 4 (Superhuman): v_max=None, hinge=0.95 - full send
 
         Args:
-            stage: Curriculum stage (1, 2, or 3)
+            stage: Curriculum stage (1-4)
         """
         if not self._use_v2:
             logger.warning("Curriculum only supported in V2 mode")
@@ -455,21 +462,23 @@ class DroneRacingEnv(gym.Env):
 
         if stage == 1:
             self._reward.set_curriculum_params(
-                gate_scale=2.0,
-                velocity_max=5.0,
+                velocity_max=10.0,
                 hinge_threshold=0.75,
             )
         elif stage == 2:
             self._reward.set_curriculum_params(
-                gate_scale=1.5,
-                velocity_max=10.0,
+                velocity_max=15.0,
                 hinge_threshold=0.85,
             )
-        else:  # stage 3
+        elif stage == 3:
             self._reward.set_curriculum_params(
-                gate_scale=1.0,
                 velocity_max=20.0,
                 hinge_threshold=0.90,
+            )
+        else:  # stage 4
+            self._reward.set_curriculum_params(
+                velocity_max=None,  # No cap - full send
+                hinge_threshold=0.95,
             )
 
         logger.info(f"Curriculum stage set to {stage}")
@@ -490,7 +499,7 @@ class DroneRacingEnv(gym.Env):
 
         if success_rate > 0.8:
             current = self._reward.curriculum_stage
-            if current < 3:
+            if current < 4:
                 self.set_curriculum_stage(current + 1)
                 logger.info(
                     f"Curriculum advanced: stage {current} -> {current + 1} "
@@ -501,7 +510,7 @@ class DroneRacingEnv(gym.Env):
         """Get current curriculum stage.
 
         Returns:
-            Current stage (1-3), or 0 if not in V2 mode.
+            Current stage (1-4), or 0 if not in V2 mode.
         """
         if not self._use_v2 or self._reward is None:
             return 0

@@ -109,6 +109,21 @@ Training time is automatically persisted across pause/resume sessions. The `Time
 
 When resuming training with `--resume`, prior elapsed time is automatically loaded and accumulated.
 
+### Curriculum Learning
+
+The `CurriculumCallback` automatically advances through 4 training stages based on success rate:
+
+| Stage | v_max | Hinge | Description |
+|-------|-------|-------|-------------|
+| 1 | 10 m/s | 0.75 | Discovery - learn to look at gates |
+| 2 | 15 m/s | 0.85 | Refinement - moderate banking |
+| 3 | 20 m/s | 0.90 | High speed - near race pace |
+| 4 | None | 0.95 | Superhuman - no limits |
+
+- Advances when success_rate > 80% (at least 1 gate per episode)
+- Saves checkpoint on each stage advancement (`ppo_stage2.zip`, etc.)
+- Logs `curriculum/stage`, `curriculum/success_rate`, `curriculum/gates_per_episode` to TensorBoard
+
 ## Evaluation
 
 Run deterministic evaluation with `torch.compile` + BF16 autocast:

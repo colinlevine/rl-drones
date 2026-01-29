@@ -427,20 +427,21 @@ The `RacingRewardV2` combines 5 components designed to beat MonoRace:
 
 **Curriculum Learning:**
 
-Three-stage curriculum with automatic progression when success_rate > 80%:
+Four-stage curriculum with automatic progression when success_rate > 80%:
 
-| Stage | Gate Scale | v_max | Hinge Threshold | Goal |
-|-------|------------|-------|-----------------|------|
-| 1 (Discovery) | 2.0x | 5 m/s | 0.75 | Learn "looking at gate" = state data |
-| 2 (Refinement) | 1.5x | 10 m/s | 0.85 | Banking and faster racing lines |
-| 3 (High Speed) | 1.0x | 20 m/s | 0.90 | Aggressive banking at lens edge |
+| Stage | v_max | Hinge | Goal |
+|-------|-------|-------|------|
+| 1 (Discovery) | 10 m/s | 0.75 | Learn to look at gates |
+| 2 (Refinement) | 15 m/s | 0.85 | Moderate banking |
+| 3 (High Speed) | 20 m/s | 0.90 | Near race pace |
+| 4 (Superhuman) | None | 0.95 | Full send - no limits |
 
 ```python
 # Manual curriculum control
 env.set_curriculum_stage(2)
 
-# Automatic progression
-env.update_curriculum(success_rate=0.85)  # Advances if > 0.8
+# Automatic progression (via CurriculumCallback in train_rl.py)
+# Advances when success_rate > 0.8, saves checkpoint on stage change
 ```
 
 ### Hybrid State Breakdown (150D)

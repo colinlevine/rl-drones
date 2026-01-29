@@ -47,10 +47,11 @@ class RacingRewardV2:
         4. Gate Pass Reward: Sparse reward on successful traversal
         5. Crash Penalty: Large negative on crash
 
-    The curriculum system provides 3 stages:
-        Stage 1 (Discovery): Large gates, slow speeds, tight hinge threshold
-        Stage 2 (Refinement): Medium gates, medium speeds, relaxed threshold
-        Stage 3 (High Speed): Normal gates, full speed, aggressive banking allowed
+    The curriculum system provides 4 stages:
+        Stage 1 (Discovery): 10 m/s, hinge=0.75 - learn to look at gates
+        Stage 2 (Refinement): 15 m/s, hinge=0.85 - moderate banking
+        Stage 3 (High Speed): 20 m/s, hinge=0.90 - near race pace
+        Stage 4 (Superhuman): No cap, hinge=0.95 - full send
 
     Attributes:
         hinge_threshold: Maximum corner coordinate before penalty kicks in
@@ -60,15 +61,14 @@ class RacingRewardV2:
         smooth_lambda: Scaling for action smoothness penalty
         gate_reward: Sparse reward for gate traversal
         crash_penalty: Large negative for crash
-        gate_scale: Curriculum gate width multiplier
-        velocity_max: Curriculum velocity limit
-        curriculum_stage: Current curriculum stage (1-3)
+        velocity_max: Curriculum velocity limit (None = disabled)
+        curriculum_stage: Current curriculum stage (1-4)
     """
 
     def __init__(
         self,
         # Hinge penalty params
-        hinge_threshold: float = 0.8,
+        hinge_threshold: float = 0.75,
         hinge_lambda: float = 2.0,
         hinge_k: float = 5.0,
         # Progress reward params
@@ -79,8 +79,7 @@ class RacingRewardV2:
         gate_reward: float = 20.0,
         crash_penalty: float = -100.0,
         # Curriculum params (updated externally)
-        gate_scale: float = 2.0,
-        velocity_max: float = 5.0,
+        velocity_max: float | None = 10.0,
         # Gate pass detection thresholds
         gate_pass_z_threshold: float = 0.5,
         gate_pass_xy_threshold: float = 0.3,
@@ -95,8 +94,7 @@ class RacingRewardV2:
             smooth_lambda: Smoothness penalty scaling
             gate_reward: Sparse reward for gate traversal
             crash_penalty: Penalty for crash
-            gate_scale: Gate width multiplier for curriculum (1.0 = normal)
-            velocity_max: Max velocity for curriculum (m/s)
+            velocity_max: Max velocity for curriculum (m/s), None to disable
             gate_pass_z_threshold: Forward distance threshold for gate pass detection
             gate_pass_xy_threshold: Lateral threshold for gate pass detection
         """
@@ -116,7 +114,6 @@ class RacingRewardV2:
         self.crash_penalty = crash_penalty
 
         # Curriculum params
-        self.gate_scale = gate_scale
         self.velocity_max = velocity_max
         self.curriculum_stage: int = 1
 
@@ -241,6 +238,31 @@ class RacingRewardV2:
         penalty = -self.smooth_lambda * float(np.sum(delta**2))
         return penalty
 
+    def _compute_velocity_penalty(
+        self, obs: NDArray[np.float32]
+    ) -> float:
+        """Soft penalty for exceeding velocity_max.
+
+        Disabled when velocity_max is None (stage 4 only).
+
+        Args:
+            obs: 150D hybrid state vector
+
+        Returns:
+            Penalty (negative or zero)
+        """
+        if self.velocity_max is None:
+            return 0.0
+
+        # V2 obs: velocity at indices 16:19 (vx, vy, vz)
+        velocity = obs[VELOCITY_START:VELOCITY_START + 3]
+        speed = float(np.linalg.norm(velocity))
+
+        if speed > self.velocity_max:
+            excess = speed - self.velocity_max
+            return -0.5 * excess  # Linear penalty
+        return 0.0
+
     def _detect_gate_pass(self, pose: NDArray[np.float32]) -> bool:
         """Detect if drone has passed through a gate.
 
@@ -332,6 +354,11 @@ class RacingRewardV2:
         components["smooth"] = smooth
         total += smooth
 
+        # 6. Velocity penalty (curriculum-based)
+        velocity = self._compute_velocity_penalty(obs)
+        components["velocity"] = velocity
+        total += velocity
+
         # Update internal state for next step
         self._prev_action = action.copy()
         self._prev_pose = pose.copy()
@@ -353,32 +380,27 @@ class RacingRewardV2:
             "smooth_lambda": self.smooth_lambda,
             "gate_reward": self.gate_reward,
             "crash_penalty": self.crash_penalty,
-            "gate_scale": self.gate_scale,
             "velocity_max": self.velocity_max,
             "curriculum_stage": self.curriculum_stage,
         }
 
     def set_curriculum_params(
         self,
-        gate_scale: float | None = None,
-        velocity_max: float | None = None,
+        velocity_max: float | None = ...,  # Use ... as sentinel (None is valid value)
         hinge_threshold: float | None = None,
     ) -> None:
         """Update curriculum parameters.
 
         Args:
-            gate_scale: New gate width multiplier
-            velocity_max: New velocity limit (m/s)
+            velocity_max: New velocity limit (m/s), or None to disable penalty
             hinge_threshold: New hinge threshold
         """
-        if gate_scale is not None:
-            self.gate_scale = gate_scale
-        if velocity_max is not None:
+        if velocity_max is not ...:
             self.velocity_max = velocity_max
         if hinge_threshold is not None:
             self.hinge_threshold = hinge_threshold
 
         logger.info(
-            f"Curriculum updated: gate_scale={self.gate_scale}, "
-            f"velocity_max={self.velocity_max}, hinge_threshold={self.hinge_threshold}"
+            f"Curriculum updated: velocity_max={self.velocity_max}, "
+            f"hinge_threshold={self.hinge_threshold}"
         )

@@ -75,6 +75,105 @@ class TimeTrackingCallback(BaseCallback):
             }, f, indent=2)
 
 
+class CurriculumCallback(BaseCallback):
+    """Auto-advance curriculum stages based on success rate."""
+
+    def __init__(
+        self,
+        eval_freq: int = 10000,
+        success_threshold: float = 0.8,
+        save_on_advance: bool = True,
+        verbose: int = 0,
+    ):
+        super().__init__(verbose)
+        self.eval_freq = eval_freq
+        self.success_threshold = success_threshold
+        self.save_on_advance = save_on_advance
+
+        # Episode tracking
+        self._episode_gates: list[int] = []
+        self._episode_successes: list[bool] = []
+        self._current_episode_gates = 0
+        self._last_eval = 0
+
+    def _init_callback(self) -> bool:
+        return True
+
+    def _on_step(self) -> bool:
+        # Track gates from info dict
+        infos = self.locals.get("infos", [{}])
+        for info in infos:
+            if info.get("gate_passed", False):
+                self._current_episode_gates += 1
+
+            # Episode ended - check for terminal flag or truncation
+            done = info.get("terminal", False) or info.get("TimeLimit.truncated", False)
+            # Also check SB3's done flags
+            dones = self.locals.get("dones", [])
+            if len(dones) > 0 and dones[0]:
+                done = True
+
+            if done:
+                success = self._current_episode_gates > 0
+                self._episode_gates.append(self._current_episode_gates)
+                self._episode_successes.append(success)
+                self._current_episode_gates = 0
+
+        # Periodic evaluation
+        if self.num_timesteps - self._last_eval >= self.eval_freq:
+            self._evaluate_and_advance()
+            self._last_eval = self.num_timesteps
+
+        return True
+
+    def _evaluate_and_advance(self) -> None:
+        if len(self._episode_successes) < 10:
+            return  # Need minimum episodes
+
+        # Calculate recent success rate
+        recent = self._episode_successes[-100:]
+        success_rate = sum(recent) / len(recent)
+
+        # Get current stage from environment
+        env = self.training_env.envs[0]
+        current_stage = env.get_curriculum_stage()
+
+        # Log to TensorBoard
+        if self.logger is not None:
+            self.logger.record("curriculum/stage", current_stage)
+            self.logger.record("curriculum/success_rate", success_rate)
+            if self._episode_gates:
+                import numpy as np
+                self.logger.record(
+                    "curriculum/gates_per_episode",
+                    np.mean(self._episode_gates[-100:])
+                )
+
+        # Advance if threshold met
+        if success_rate > self.success_threshold and current_stage < 4:
+            env.set_curriculum_stage(current_stage + 1)
+
+            if self.verbose:
+                print(
+                    f"Curriculum: stage {current_stage} -> {current_stage + 1} "
+                    f"(success_rate={success_rate:.2f})"
+                )
+
+            # Save checkpoint on stage advance
+            if self.save_on_advance:
+                path = f"checkpoints/rl_checkpoints/ppo_stage{current_stage + 1}.zip"
+                self.model.save(path)
+                if self.verbose:
+                    print(f"Saved stage checkpoint: {path}")
+
+            # Clear history for new stage
+            self._episode_successes.clear()
+            self._episode_gates.clear()
+
+    def _on_training_end(self) -> None:
+        pass
+
+
 def setup_logging(verbose: bool = False) -> None:
     """Configure logging."""
     level = logging.DEBUG if verbose else logging.INFO
@@ -373,7 +472,14 @@ def main() -> int:
         verbose=1,
     )
 
-    callbacks = CallbackList([checkpoint_callback, time_callback])
+    curriculum_callback = CurriculumCallback(
+        eval_freq=args.save_interval,
+        success_threshold=0.8,
+        save_on_advance=True,
+        verbose=1,
+    )
+
+    callbacks = CallbackList([checkpoint_callback, time_callback, curriculum_callback])
 
     # Ensure checkpoint directory exists
     Path("checkpoints/rl_checkpoints").mkdir(parents=True, exist_ok=True)

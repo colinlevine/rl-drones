@@ -56,7 +56,8 @@ def benchmark_model(
     print(f"Warming up ({warmup_iterations} iterations)...")
     with torch.no_grad():
         for _ in range(warmup_iterations):
-            _ = model(dummy_input)
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                _ = model(dummy_input)
 
     # Synchronize before timing
     if device == "cuda":
@@ -74,7 +75,8 @@ def benchmark_model(
                 end_event = torch.cuda.Event(enable_timing=True)
 
                 start_event.record()
-                _ = model(dummy_input)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    _ = model(dummy_input)
                 end_event.record()
 
                 torch.cuda.synchronize()

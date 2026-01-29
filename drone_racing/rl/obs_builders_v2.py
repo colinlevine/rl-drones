@@ -313,8 +313,8 @@ class PerceptionObsBuilderV2:
         """
         tensor = self._preprocess_frame(frame)
 
-        # Get model outputs
-        outputs = self.model(tensor)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            outputs = self.model(tensor)
 
         pose = outputs["pose"].squeeze(0).cpu().numpy()
         covariance = outputs["covariance"].squeeze(0).cpu().numpy()

@@ -330,19 +330,14 @@ class PerceptionObsBuilder:
                 [512:518] - delta pose (tx, ty, tz, rx, ry, rz)
                 [518:520] - gate centroid (cx, cy)
         """
-        # Preprocess
         tensor = self._preprocess_frame(frame)
 
-        # Extract backbone features
-        features = self.model.backbone(tensor)  # (1, 512)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            features = self.model.backbone(tensor)
+            delta_pose = self.model.pose_head(features)
+            gate_centroid = self.model.gate_head(features)
 
-        # Get head predictions
-        delta_pose = self.model.pose_head(features)  # (1, 6)
-        gate_centroid = self.model.gate_head(features)  # (1, 2)
-
-        # Concatenate all components
-        obs = torch.cat([features, delta_pose, gate_centroid], dim=1)  # (1, 520)
-
+        obs = torch.cat([features, delta_pose, gate_centroid], dim=1)
         return obs.squeeze(0).cpu().numpy()
 
     def get_observation(self) -> NDArray[np.float32]:

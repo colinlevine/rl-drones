@@ -51,7 +51,8 @@ def benchmark_latency(
     # Warmup (important for torch.compile)
     with torch.no_grad():
         for _ in range(warmup_iterations):
-            _ = model(dummy_input)
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                _ = model(dummy_input)
 
     if device == "cuda":
         torch.cuda.synchronize()
@@ -65,7 +66,8 @@ def benchmark_latency(
                 end_event = torch.cuda.Event(enable_timing=True)
 
                 start_event.record()
-                _ = model(dummy_input)
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    _ = model(dummy_input)
                 end_event.record()
 
                 torch.cuda.synchronize()

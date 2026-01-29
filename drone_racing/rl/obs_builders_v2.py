@@ -316,15 +316,33 @@ class PerceptionObsBuilderV2:
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
             outputs = self.model(tensor)
 
+        # Extract and sanitize outputs
         pose = outputs["pose"].squeeze(0).cpu().numpy()
         covariance = outputs["covariance"].squeeze(0).cpu().numpy()
         corner_conf = outputs["corner_conf"].squeeze(0).cpu().numpy()
         latent = outputs["latent"].squeeze(0).cpu().numpy()
+        corners = outputs["corners"].squeeze(0).cpu().numpy()
+
+        # === SANITIZATION ===
+        # Clamp pose to reasonable range (prevents NaN/Inf propagation)
+        pose = np.clip(pose, -100.0, 100.0)
+        pose = np.nan_to_num(pose, nan=0.0, posinf=100.0, neginf=-100.0)
+
+        # Covariance must be positive
+        covariance = np.clip(covariance, 1e-6, 100.0)
+        covariance = np.nan_to_num(covariance, nan=1.0, posinf=100.0, neginf=1e-6)
+
+        # Corner confidence in [0, 1]
+        corner_conf = np.clip(corner_conf, 0.0, 1.0)
+
+        # Corners in [0, 1]
+        corners = np.clip(corners, 0.0, 1.0)
+
+        # Latent - just handle NaN/Inf
+        latent = np.nan_to_num(latent, nan=0.0, posinf=10.0, neginf=-10.0)
+        # === END SANITIZATION ===
 
         # Cache corners for reward function (normalized to [-1, 1])
-        # Corner head outputs [0, 1] via soft-argmax (see corner_head.py)
-        # Convert: 0 -> -1, 0.5 -> 0, 1 -> +1
-        corners = outputs["corners"].squeeze(0).cpu().numpy()
         self._last_corners = corners * 2.0 - 1.0  # [0,1] -> [-1,1]
 
         # Update pose history

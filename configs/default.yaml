@@ -1,0 +1,80 @@
+# AI Grand Prix - Default Configuration
+# Hyperparameters, paths, and model configuration
+
+# Data paths
+data:
+  root: "../datasets"  # Relative to notebooks/ directory
+  euroc_sequences:
+    - "V1_01_easy"
+    - "V1_02_medium"
+    - "V1_03_difficult"  # high-challenge environment for Phase 1
+  uzh_fpv_sequences:
+    - "indoor_forward_3"
+    - "indoor_forward_6"
+    - "indoor_45_2"
+    - "outdoor_forward_1"
+    - "outdoor_45_1"
+    # - "outdoor_45_2"  # Not downloaded
+
+# Model architecture
+model:
+  backbone: "resnet18"  # Options: resnet18, mobilenetv3_large
+  pretrained: true
+  image_size: 224
+  feature_dim: 512  # 512 for resnet18, 1280 for mobilenetv3_large
+
+# Phase 1: Perception pretraining
+phase1:
+  epochs: 50
+  batch_size: 32
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-5
+  scheduler: "cosine"  # Options: cosine, step
+  warmup_epochs: 5
+  early_stopping_patience: 7  # Stop if val_loss doesn't improve for N epochs (null=disabled)
+
+  # Data augmentation
+  augmentation:
+    enabled: true
+    color_jitter: 0.2
+    random_crop: true
+    horizontal_flip: false  # Disabled - breaks motion consistency
+
+  # Logging
+  log_interval: 100  # Log every N batches
+  save_interval: 5   # Save checkpoint every N epochs
+
+# Phase 2: Control (stub)
+phase2:
+  epochs: 100
+  batch_size: 16
+  sequence_length: 8
+  learning_rate: 5.0e-5
+
+# Phase 3: Racing (stub)
+phase3:
+  epochs: 50
+  batch_size: 8
+  learning_rate: 1.0e-5
+
+# Synchronization
+sync:
+  tolerance_ms: 10.0  # Max time difference for image-pose pairing
+  imu_interp_hz: 200  # IMU interpolation rate
+
+# Calibration
+calibration:
+  undistort: true     # Toggle lens undistortion
+  alpha: 0.0          # 0=no black pixels, 1=retain all pixels
+
+# Hardware
+hardware:
+  device: "cuda"
+  mixed_precision: true
+  num_workers: 4
+  pin_memory: true
+
+# Checkpoints
+checkpoint:
+  dir: "checkpoints"
+  resume: null  # Path to checkpoint to resume from

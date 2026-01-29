@@ -18,13 +18,61 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
+import time
 from pathlib import Path
 
 # Add project root to path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+
+from stable_baselines3.common.callbacks import BaseCallback
+
+
+class TimeTrackingCallback(BaseCallback):
+    """Track cumulative wall-clock training time across pause/resume."""
+
+    def __init__(self, save_path: str, save_freq: int = 10000, verbose: int = 0):
+        super().__init__(verbose)
+        self.save_path = Path(save_path)
+        self.save_freq = save_freq
+        self.metadata_file = self.save_path / "training_metadata.json"
+        self._start_time = 0.0
+        self._prior_elapsed = 0.0
+        self._last_save = 0
+
+    def _init_callback(self) -> bool:
+        self.save_path.mkdir(parents=True, exist_ok=True)
+        self._start_time = time.time()
+
+        if self.metadata_file.exists():
+            with open(self.metadata_file) as f:
+                data = json.load(f)
+                self._prior_elapsed = data.get("elapsed_time_seconds", 0.0)
+                if self.verbose:
+                    print(f"Resuming with {self._prior_elapsed/3600:.2f}h prior training")
+        return True
+
+    def _on_step(self) -> bool:
+        if self.num_timesteps - self._last_save >= self.save_freq:
+            self._save_metadata()
+            self._last_save = self.num_timesteps
+        return True
+
+    def _on_training_end(self) -> None:
+        self._save_metadata()
+
+    def _save_metadata(self) -> None:
+        total = self._prior_elapsed + (time.time() - self._start_time)
+        with open(self.metadata_file, "w") as f:
+            json.dump({
+                "elapsed_time_seconds": total,
+                "elapsed_time_hours": total / 3600,
+                "num_timesteps": self.num_timesteps,
+                "last_updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }, f, indent=2)
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -254,7 +302,7 @@ def main() -> int:
     # Import here to avoid slow imports if checks fail
     try:
         from stable_baselines3 import PPO
-        from stable_baselines3.common.callbacks import CheckpointCallback
+        from stable_baselines3.common.callbacks import CallbackList, CheckpointCallback
     except ImportError:
         logger.error(
             "stable-baselines3 not installed. Run:\n"
@@ -319,6 +367,14 @@ def main() -> int:
         save_vecnormalize=False,
     )
 
+    time_callback = TimeTrackingCallback(
+        save_path="checkpoints/rl_checkpoints",
+        save_freq=args.save_interval,
+        verbose=1,
+    )
+
+    callbacks = CallbackList([checkpoint_callback, time_callback])
+
     # Ensure checkpoint directory exists
     Path("checkpoints/rl_checkpoints").mkdir(parents=True, exist_ok=True)
     Path("logs/rl_tensorboard").mkdir(parents=True, exist_ok=True)
@@ -332,7 +388,7 @@ def main() -> int:
     try:
         model.learn(
             total_timesteps=args.timesteps,
-            callback=checkpoint_callback,
+            callback=callbacks,
             log_interval=args.log_interval,
             progress_bar=True,
         )

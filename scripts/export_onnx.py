@@ -16,6 +16,53 @@ import torch.onnx
 from drone_racing.models.backbone import PerceptionBackbone, PerceptionModel
 
 
+def validate_onnx_export(
+    pytorch_model: torch.nn.Module,
+    onnx_path: str,
+    dummy_input: torch.Tensor,
+    rtol: float = 1e-3,
+    atol: float = 1e-5,
+) -> dict:
+    """Validate ONNX export by comparing PyTorch vs ONNX outputs.
+
+    Args:
+        pytorch_model: PyTorch model (must be in eval mode)
+        onnx_path: Path to exported ONNX model
+        dummy_input: Input tensor for inference
+        rtol: Relative tolerance for comparison
+        atol: Absolute tolerance for comparison
+
+    Returns:
+        Dict with 'valid' (bool), 'max_diff', and 'mean_diff' keys
+    """
+    import onnxruntime as ort
+    import numpy as np
+
+    pytorch_model.eval()
+    with torch.no_grad():
+        pt_output = pytorch_model(dummy_input)
+
+    if isinstance(pt_output, dict):
+        pt_output = pt_output.get("features", list(pt_output.values())[0])
+    pt_numpy = pt_output.cpu().float().numpy()
+
+    session = ort.InferenceSession(
+        onnx_path,
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+    )
+    input_name = session.get_inputs()[0].name
+    onnx_output = session.run(None, {input_name: dummy_input.cpu().float().numpy()})[0]
+
+    max_diff = np.abs(pt_numpy - onnx_output).max()
+    mean_diff = np.abs(pt_numpy - onnx_output).mean()
+
+    return {
+        "valid": np.allclose(pt_numpy, onnx_output, rtol=rtol, atol=atol),
+        "max_diff": float(max_diff),
+        "mean_diff": float(mean_diff),
+    }
+
+
 def export_backbone(
     checkpoint_path: str,
     output_path: str,
@@ -23,6 +70,7 @@ def export_backbone(
     image_size: int = 224,
     opset_version: int = 17,
     simplify: bool = True,
+    validate: bool = False,
 ) -> None:
     """Export backbone to ONNX.
 
@@ -33,6 +81,7 @@ def export_backbone(
         image_size: Input image size
         opset_version: ONNX opset version
         simplify: Whether to simplify the ONNX model
+        validate: Whether to validate PyTorch vs ONNX outputs
     """
     print(f"Loading checkpoint from {checkpoint_path}")
 
@@ -107,6 +156,18 @@ def export_backbone(
                 print("Warning: Simplified model validation failed, keeping original")
         except ImportError:
             print("Note: Install 'onnxsim' package to simplify model")
+
+    # Validate if requested
+    if validate:
+        print("Validating PyTorch vs ONNX outputs...")
+        try:
+            val_results = validate_onnx_export(model, str(output_path), dummy_input)
+            if val_results["valid"]:
+                print(f"  Validation PASSED (max_diff={val_results['max_diff']:.6f})")
+            else:
+                print(f"  Validation FAILED (max_diff={val_results['max_diff']:.6f})")
+        except ImportError:
+            print("Note: Install 'onnxruntime' to validate model")
 
 
 def benchmark_onnx(
@@ -229,6 +290,11 @@ def main():
         help="Run inference benchmark after export",
     )
     parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Validate ONNX vs PyTorch outputs",
+    )
+    parser.add_argument(
         "--benchmark-iterations",
         type=int,
         default=100,
@@ -250,6 +316,7 @@ def main():
         image_size=args.image_size,
         opset_version=args.opset,
         simplify=not args.no_simplify,
+        validate=args.validate,
     )
 
     # Benchmark if requested

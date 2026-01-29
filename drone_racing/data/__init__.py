@@ -5,6 +5,7 @@ from .calibration import (
     CameraCalibration,
     load_euroc_calibration,
     load_uzh_fpv_calibration,
+    load_tii_racing_calibration,
 )
 from .euroc import EuRoCDataset
 from .uzh_fpv import UZHFPVDataset
@@ -23,6 +24,7 @@ __all__ = [
     "CameraCalibration",
     "load_euroc_calibration",
     "load_uzh_fpv_calibration",
+    "load_tii_racing_calibration",
     "EuRoCDataset",
     "UZHFPVDataset",
     "TIIRacingDataset",

@@ -13,6 +13,7 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from .base import DroneDataset, DroneSample
+from .calibration import CameraCalibration, load_tii_racing_calibration
 
 
 class TIIRacingDataset(DroneDataset):
@@ -21,7 +22,7 @@ class TIIRacingDataset(DroneDataset):
     Data format:
     - Images: data/{piloted,autonomous}/flight-*/camera_flight-*/frame_*.jpg
     - Poses: data/{piloted,autonomous}/flight-*/*_cam_ts_sync.csv
-    - Labels: data/{piloted,autonomous}/flight-*/labels_flight-*/frame_*.txt (YOLO format)
+    - Labels: data/{piloted,autonomous}/flight-*/label_flight-*/frame_*.txt (YOLO format)
 
     The CSV contains columns:
     - timestamp: Camera timestamp
@@ -40,6 +41,7 @@ class TIIRacingDataset(DroneDataset):
         skip_frames: int = 1,
         subsample_rate: int = 1,
         load_gate_labels: bool = True,
+        load_calibration: bool = False,
     ):
         """Initialize TII Racing dataset.
 
@@ -52,9 +54,11 @@ class TIIRacingDataset(DroneDataset):
             skip_frames: Number of frames to skip between samples
             subsample_rate: Use every Nth frame pair (for faster prototyping)
             load_gate_labels: Whether to load gate centroid labels
+            load_calibration: Whether to load camera calibration
         """
         self.subsample_rate = subsample_rate
         self.load_gate_labels = load_gate_labels
+        self.calibration: Optional[CameraCalibration] = None
 
         # Storage for sequence data
         self._poses: dict[str, np.ndarray] = {}
@@ -63,6 +67,14 @@ class TIIRacingDataset(DroneDataset):
         self._label_paths: dict[str, list[Path | None]] = {}
 
         root = Path(root).expanduser()
+
+        # Load calibration if requested
+        if load_calibration:
+            try:
+                self.calibration = load_tii_racing_calibration(root)
+                print(f"Loaded TII-Racing calibration: {self.calibration.resolution}")
+            except FileNotFoundError as e:
+                print(f"Warning: Could not load TII-Racing calibration: {e}")
 
         # Auto-discover sequences if not specified
         if sequences is None:
@@ -134,7 +146,7 @@ class TIIRacingDataset(DroneDataset):
         camera_dir = camera_dirs[0]
 
         # Find labels directory (optional)
-        label_dirs = list(seq_path.glob("labels_flight-*"))
+        label_dirs = list(seq_path.glob("label_flight-*"))
         label_dir = label_dirs[0] if label_dirs else None
 
         # Load CSV data

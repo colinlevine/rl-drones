@@ -5,6 +5,7 @@ distortion coefficients from EuRoC and UZH-FPV datasets.
 """
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -235,3 +236,71 @@ def load_uzh_fpv_calibration(seq_path: str | Path, camera: str = "cam0") -> Came
     resolution = tuple(resolution)
 
     return CameraCalibration(K=K, D=D, resolution=resolution, distortion_model=distortion_model)
+
+
+def load_tii_racing_calibration(root_path: str | Path) -> CameraCalibration:
+    """Load camera calibration from TII-Racing dataset.
+
+    TII-Racing calibration is stored in JSON format in the camera_calibration/ directory.
+    Files are named by trajectory type: calib_ap-ellipse-lemniscate.json, etc.
+
+    JSON format:
+        {
+            "mtx": [[fx, 0, cx], [0, fy, cy], [0, 0, 1]],
+            "dist": [k1, k2, p1, p2, k3]
+        }
+
+    Args:
+        root_path: Path to TII-Racing root directory (containing camera_calibration/)
+
+    Returns:
+        CameraCalibration with intrinsics and distortion
+
+    Raises:
+        FileNotFoundError: If no calibration file found
+        ValueError: If calibration format is invalid
+    """
+    root_path = Path(root_path)
+
+    # Look for calibration JSON files
+    calib_dir = root_path / "camera_calibration"
+    if not calib_dir.exists():
+        raise FileNotFoundError(f"Calibration directory not found: {calib_dir}")
+
+    # Find any calib_*.json file (prefer the general one)
+    calib_files = list(calib_dir.glob("calib_*.json"))
+    if not calib_files:
+        raise FileNotFoundError(f"No calibration files found in {calib_dir}")
+
+    # Prefer the general calibration if available
+    calib_path = None
+    for f in calib_files:
+        if "ellipse-lemniscate" in f.name:
+            calib_path = f
+            break
+    if calib_path is None:
+        calib_path = calib_files[0]
+
+    with open(calib_path, "r") as f:
+        data = json.load(f)
+
+    # Parse intrinsic matrix
+    if "mtx" not in data:
+        raise ValueError(f"Missing 'mtx' in calibration file: {calib_path}")
+
+    mtx = np.array(data["mtx"], dtype=np.float64)
+    if mtx.shape != (3, 3):
+        raise ValueError(f"Invalid intrinsic matrix shape: {mtx.shape}")
+
+    # Parse distortion coefficients (take first 4 for our format)
+    dist = data.get("dist", [[0, 0, 0, 0, 0]])[0]
+    if len(dist) < 4:
+        dist = list(dist) + [0] * (4 - len(dist))
+    D = np.array(dist[:4], dtype=np.float64)
+
+    # TII-Racing uses standard radtan model
+    # Resolution not in calibration file - use typical drone camera resolution
+    # Could be extracted from actual images if needed
+    resolution = (640, 480)
+
+    return CameraCalibration(K=mtx, D=D, resolution=resolution, distortion_model="radtan")

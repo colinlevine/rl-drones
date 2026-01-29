@@ -557,7 +557,7 @@ def main():
 
     args = parser.parse_args()
 
-    data_root = Path(args.data_root).expanduser()
+    data_root = Path(args.data_root).expanduser().resolve()
     print(f"Data root: {data_root}")
 
     if args.calib_only:

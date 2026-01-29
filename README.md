@@ -171,6 +171,9 @@ ai-drone/
 │       ├── custom_policy.py   # SB3 policy wrapper
 │       └── ...
 ├── scripts/
+│   ├── train_rl.py            # RL training with time tracking
+│   ├── eval_rl.py             # Deterministic evaluation
+│   └── export_onnx.py         # ONNX export with validation
 └── notebooks/
     ├── 01_visual_validation.ipynb
     ├── 02_latency_benchmark.ipynb
@@ -261,10 +264,22 @@ python scripts/download_datasets.py --tii-racing
 
 Run `notebooks/03_train_phase1.ipynb` in Jupyter.
 
-### 4. Train RL Policy (TODO)
+### 4. Train RL Policy
 
 ```bash
-python scripts/train_rl.py --policy mhc --checkpoint checkpoints/best_model_v2.pt
+python scripts/train_rl.py --checkpoint checkpoints/best_model_v2.pt
+```
+
+Training time is automatically tracked across pause/resume sessions in `checkpoints/rl_checkpoints/training_metadata.json`.
+
+### 5. Evaluate & Export
+
+```bash
+# Evaluate trained agent (deterministic, torch.compile + BF16)
+python scripts/eval_rl.py --checkpoint checkpoints/rl_checkpoints/ppo_drone_500000_steps.zip --episodes 20
+
+# Export perception backbone to ONNX with validation
+python scripts/export_onnx.py --checkpoint checkpoints/best_model.pt --validate --benchmark
 ```
 
 ---
@@ -376,6 +391,28 @@ obs, info = env.reset()  # obs.shape = (150,)
 obs, reward, term, trunc, info = env.step(action)  # action.shape = (4,)
 ```
 
+**DCL Game Setup (IMPORTANT):**
+
+DCL must be set to **Acro Mode** for correct physics. Other modes add altitude/stabilization assist that will confuse the agent.
+
+| DCL Mode | Throttle | Use for RL? |
+|----------|----------|-------------|
+| Arcade | Altitude-assisted | No |
+| GPS | Stabilized + altitude hold | No |
+| Angle | Stabilized | No |
+| **Acro** | **Absolute thrust, full manual** | **Yes** |
+
+**Action Space (4D continuous, [-1, 1]):**
+
+| Index | Axis | Mapping | Notes |
+|-------|------|---------|-------|
+| 0 | Throttle | ABS_Y | -1=full thrust (climb), +1=zero thrust (fall), 0≈hover |
+| 1 | Yaw | ABS_X | -1=left, +1=right |
+| 2 | Pitch | ABS_RY | -1=forward, +1=backward |
+| 3 | Roll | ABS_RX | -1=left, +1=right |
+
+Note: Throttle uses gamepad Y-axis convention (inverted). The agent learns this mapping through RL.
+
 **SOTA Reward Function (V2):**
 
 The `RacingRewardV2` combines 5 components designed to beat MonoRace:
@@ -449,7 +486,7 @@ env.update_curriculum(success_rate=0.85)  # Advances if > 0.8
 - [x] Pure GPU operations (no .cpu() calls)
 - [x] P99 latency <1.5ms with torch.compile
 - [x] Stream overhead <2x vs MLP (actually 0.70x!)
-- [ ] Policy outputs bounded to [-1, 1]
+- [x] Policy outputs bounded to [-1, 1]
 - [ ] PPO training loop runs
 - [ ] Stream weights interpretable
 
@@ -458,11 +495,11 @@ env.update_curriculum(success_rate=0.85)  # Advances if > 0.8
 - [x] Progress reward: positive when approaching gate (tz decreasing)
 - [x] Smoothness penalty: higher for larger action changes
 - [x] Corner caching: obs_builder.last_corners populated after get_observation()
-- [ ] Curriculum stages update correctly
+- [x] Curriculum stages update correctly
 
 ### End-to-End
-- [ ] V2 env produces 150D observations
-- [ ] V2 env passes corners to reward function
+- [x] V2 env produces 150D observations
+- [x] V2 env passes corners to reward function
 - [ ] mHC policy integrates with SB3
 - [ ] Agent navigates first gate
 - [ ] Comparison vs MonoRace baseline

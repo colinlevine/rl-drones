@@ -85,14 +85,51 @@ For consistent frame capture:
 
 ```bash
 # Ensure DCL is running in Freestyle mode first!
-python -m drone_racing.rl.train
+python scripts/train_rl.py
 ```
 
 ### Training with Custom Config
 
 ```bash
-python -m drone_racing.rl.train --config path/to/config.yaml
+python scripts/train_rl.py --timesteps 500000 --checkpoint checkpoints/best_model.pt
 ```
+
+### Training Time Tracking
+
+Training time is automatically persisted across pause/resume sessions. The `TimeTrackingCallback` saves cumulative wall-clock time to `checkpoints/rl_checkpoints/training_metadata.json`:
+
+```json
+{
+  "elapsed_time_seconds": 3661.5,
+  "elapsed_time_hours": 1.02,
+  "num_timesteps": 50000,
+  "last_updated": "2026-01-29 14:30:00"
+}
+```
+
+When resuming training with `--resume`, prior elapsed time is automatically loaded and accumulated.
+
+## Evaluation
+
+Run deterministic evaluation with `torch.compile` + BF16 autocast:
+
+```bash
+# Basic evaluation (10 episodes)
+python scripts/eval_rl.py --checkpoint checkpoints/rl_checkpoints/ppo_drone_500000_steps.zip
+
+# More episodes with verbose output
+python scripts/eval_rl.py --checkpoint ... --episodes 50 -v
+
+# With latency benchmark and JSON output
+python scripts/eval_rl.py --checkpoint ... --episodes 20 --benchmark-latency --output results.json
+```
+
+**Metrics collected:**
+- Episode reward (mean, std, min, max)
+- Episode length
+- Gates passed
+- Success rate
+- Inference latency (P50, P95, P99) with `--benchmark-latency`
 
 ### Verify Gamepad Connection
 
@@ -197,3 +234,11 @@ Use this if the drone behaves unexpectedly or you need to regain manual control.
 | `terminal_conditions.py` | Episode termination logic |
 | `actions.py` | Virtual gamepad handler |
 | `state_setters.py` | Episode reset mechanism |
+
+## Scripts
+
+| Script | Description |
+|--------|-------------|
+| `scripts/train_rl.py` | PPO training with time tracking |
+| `scripts/eval_rl.py` | Deterministic evaluation with torch.compile + BF16 |
+| `scripts/export_onnx.py` | ONNX export with `--validate` for PyTorch/ONNX comparison |

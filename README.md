@@ -172,6 +172,9 @@ ai-drone/
 │       └── ...
 ├── scripts/
 └── notebooks/
+    ├── 01_visual_validation.ipynb
+    ├── 02_latency_benchmark.ipynb
+    └── 03_train_phase1.ipynb    # V2 perception training (4-corner + EPro-PnP)
 ```
 
 ---
@@ -180,43 +183,24 @@ ai-drone/
 
 ### Phase 1: V2 Perception Pretraining
 
-Train the V2 perception model with multi-task losses:
+Train via notebook: `notebooks/03_train_phase1.ipynb`
 
-```python
-from drone_racing.training import train_perception_v2, V2TrainingConfig
-from drone_racing.data import TIIRacingDataset, collate_drone_samples
-from torch.utils.data import DataLoader
+**Datasets:**
+- TII-Racing (~92k samples) - WITH 4-corner gate labels (primary)
+- EuRoC (~6.6k samples) - no gate labels (visual diversity)
+- UZH-FPV - no gate labels (high-speed FPV)
 
-# Load dataset with corner annotations
-dataset = TIIRacingDataset(
-    root="data/tii-racing",
-    load_gate_labels=True,
-)
-
-train_loader = DataLoader(
-    dataset,
-    batch_size=16,
-    collate_fn=collate_drone_samples,
-)
-
-# Train
-config = V2TrainingConfig(
-    epochs=50,
-    image_size=384,
-    corner_loss_weight=1.0,
-    pose_loss_weight=0.5,
-)
-
-model, history = train_perception_v2(train_loader, config=config)
-```
+Samples without gate labels have zero visibility, so they contribute to latent regularization but not corner/pose/conf losses.
 
 **Multi-task Loss:**
 ```
-loss = corner_weight × MSE(corners)
+loss = corner_weight × MSE(corners, visibility-weighted)
      + pose_weight × smoothL1(reprojection)
      + conf_weight × BCE(confidence)
      + latent_weight × variance_regularization
 ```
+
+**Output:** `checkpoints/best_model_v2.pt`
 
 ### Phase 2: RL Training with mHC Policy
 
@@ -262,11 +246,9 @@ python scripts/download_datasets.py --tii-racing
 
 ### 3. Train V2 Perception
 
-```bash
-python scripts/train_perception.py --version v2 --config configs/default.yaml
-```
+Run `notebooks/03_train_phase1.ipynb` in Jupyter.
 
-### 4. Train RL Policy
+### 4. Train RL Policy (TODO)
 
 ```bash
 python scripts/train_rl.py --policy mhc --checkpoint checkpoints/best_model_v2.pt
@@ -278,9 +260,9 @@ python scripts/train_rl.py --policy mhc --checkpoint checkpoints/best_model_v2.p
 
 | Dataset | Samples | Corner Labels | Use Case |
 |---------|---------|---------------|----------|
-| TII-Racing | ~50k+ | Yes (YOLO format) | Primary training |
-| EuRoC MAV | ~3k | No | General drone motion |
-| UZH-FPV | ~15k+ | No | High-speed FPV |
+| TII-Racing | ~92k | Yes (YOLO format) | Primary V2 training |
+| EuRoC MAV | ~6.6k | No | Visual diversity |
+| UZH-FPV | ~15k+ | No | High-speed FPV (optional) |
 
 **TII Racing YOLO format with corners:**
 ```

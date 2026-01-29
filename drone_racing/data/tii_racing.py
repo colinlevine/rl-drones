@@ -273,9 +273,13 @@ class TIIRacingDataset(DroneDataset):
         # Load gate label if available
         gate_centroid = None
         gate_visible = False
+        gate_corners = None
+        corner_visibility = None
         label_path = self._label_paths[seq_name][curr_idx]
         if label_path is not None:
-            gate_centroid, gate_visible = self._load_gate_label(label_path)
+            gate_centroid, gate_visible, gate_corners, corner_visibility = (
+                self._load_gate_label(label_path)
+            )
 
         return DroneSample(
             image=image,
@@ -283,6 +287,8 @@ class TIIRacingDataset(DroneDataset):
             timestamp=timestamp,
             gate_centroid=gate_centroid,
             gate_visible=gate_visible,
+            gate_corners=gate_corners,
+            corner_visibility=corner_visibility,
         )
 
     def _compute_delta_pose(
@@ -322,38 +328,65 @@ class TIIRacingDataset(DroneDataset):
 
         return np.concatenate([delta_pos, delta_rot]).astype(np.float32)
 
-    def _load_gate_label(self, label_path: Path) -> tuple[torch.Tensor | None, bool]:
-        """Load gate centroid from YOLO label file.
+    def _load_gate_label(
+        self, label_path: Path
+    ) -> tuple[torch.Tensor | None, bool, torch.Tensor | None, torch.Tensor | None]:
+        """Load gate centroid and corners from YOLO label file.
 
-        YOLO format: class cx cy w h [corner coords...]
-        We only need cx, cy (normalized center coordinates).
+        TII Racing YOLO format with corners:
+        0 cx cy w h tlx tly tlv trx try trv brx bry brv blx bly blv
+
+        Where:
+        - cx, cy: normalized center coordinates
+        - w, h: normalized width/height
+        - tl/tr/br/bl: top-left, top-right, bottom-right, bottom-left corners
+        - tlx, tly: corner x, y coordinates (normalized)
+        - tlv: corner visibility (0 or 1)
 
         Args:
             label_path: Path to label .txt file
 
         Returns:
-            Tuple of (gate_centroid tensor [2], gate_visible bool)
+            Tuple of (gate_centroid [2], gate_visible, gate_corners [4,2], corner_visibility [4])
         """
         try:
             with open(label_path, "r") as f:
                 lines = f.readlines()
 
             if not lines:
-                return None, False
+                return None, False, None, None
 
             # Parse first line (assuming one gate per frame)
             parts = lines[0].strip().split()
             if len(parts) < 5:
-                return None, False
+                return None, False, None, None
 
             # YOLO format: class cx cy w h ...
             cx = float(parts[1])
             cy = float(parts[2])
+            centroid = torch.tensor([cx, cy], dtype=torch.float32)
 
-            return torch.tensor([cx, cy], dtype=torch.float32), True
+            # Check for corner annotations (17 total values: class + cx cy w h + 4 corners × 3)
+            corners = None
+            visibility = None
+            if len(parts) >= 17:
+                # Parse 4 corners: tl, tr, br, bl (each has x, y, visibility)
+                corner_data = []
+                vis_data = []
+                for i, offset in enumerate([5, 8, 11, 14]):  # Starting indices for each corner
+                    corner_x = float(parts[offset])
+                    corner_y = float(parts[offset + 1])
+                    corner_vis = float(parts[offset + 2])
+                    corner_data.append([corner_x, corner_y])
+                    vis_data.append(corner_vis)
+
+                corners = torch.tensor(corner_data, dtype=torch.float32)  # [4, 2]
+                visibility = torch.tensor(vis_data, dtype=torch.float32)  # [4]
+
+            return centroid, True, corners, visibility
 
         except Exception:
-            return None, False
+            return None, False, None, None
 
     def get_sequence_info(self) -> dict[str, dict]:
         """Get information about loaded sequences.

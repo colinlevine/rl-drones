@@ -26,6 +26,7 @@ from gymnasium import spaces
 
 from .actions import LinuxGamepadHandler
 from .obs_builders import PerceptionObsBuilder, TOTAL_OBS_DIM
+from .obs_builders_v2 import PerceptionObsBuilderV2, TOTAL_OBS_DIM_V2
 from .rewards import RacingReward
 from .state_setters import DCLResetter
 from .terminal_conditions import EndCondition
@@ -85,6 +86,8 @@ class DroneRacingEnv(gym.Env):
         timeout_seconds: float = 20.0,
         # Reset parameters
         reset_cooldown: float = 2.0,
+        # V2 architecture mode
+        use_v2: bool = False,
     ):
         """Initialize drone racing environment.
 
@@ -103,12 +106,14 @@ class DroneRacingEnv(gym.Env):
         super().__init__()
 
         self.render_mode = render_mode
+        self._use_v2 = use_v2
 
-        # Define spaces
+        # Define observation space based on architecture version
+        obs_dim = TOTAL_OBS_DIM_V2 if use_v2 else TOTAL_OBS_DIM
         self.observation_space = spaces.Box(
             low=-np.inf,
             high=np.inf,
-            shape=(TOTAL_OBS_DIM,),
+            shape=(obs_dim,),
             dtype=np.float32,
         )
 
@@ -133,7 +138,7 @@ class DroneRacingEnv(gym.Env):
         self._reset_cooldown = reset_cooldown
 
         # Components (lazy initialized)
-        self._obs_builder: PerceptionObsBuilder | None = None
+        self._obs_builder: PerceptionObsBuilder | PerceptionObsBuilderV2 | None = None
         self._gamepad: LinuxGamepadHandler | None = None
         self._reward: RacingReward | None = None
         self._terminal: EndCondition | None = None
@@ -158,12 +163,21 @@ class DroneRacingEnv(gym.Env):
 
         logger.info("Initializing environment components...")
 
-        # Initialize observation builder (loads model)
-        self._obs_builder = PerceptionObsBuilder(
-            checkpoint_path=self._checkpoint_path,
-            device=self._device,
-            use_compile=self._use_compile,
-        )
+        # Initialize observation builder based on architecture version
+        if self._use_v2:
+            logger.info("Using V2 architecture (150D hybrid state)")
+            self._obs_builder = PerceptionObsBuilderV2(
+                checkpoint_path=self._checkpoint_path,
+                device=self._device,
+                use_compile=self._use_compile,
+            )
+        else:
+            logger.info("Using V1 architecture (2080D stacked features)")
+            self._obs_builder = PerceptionObsBuilder(
+                checkpoint_path=self._checkpoint_path,
+                device=self._device,
+                use_compile=self._use_compile,
+            )
 
         # Initialize virtual gamepad
         try:
@@ -263,9 +277,10 @@ class DroneRacingEnv(gym.Env):
         # Check if in cooldown
         if self._resetter.should_skip_step():
             # During cooldown, return frozen state
+            obs_dim = TOTAL_OBS_DIM_V2 if self._use_v2 else TOTAL_OBS_DIM
             self._gamepad.send_neutral()
             return (
-                self._resetter.get_frozen_obs(TOTAL_OBS_DIM),
+                self._resetter.get_frozen_obs(obs_dim),
                 0.0,
                 False,
                 False,
@@ -286,9 +301,15 @@ class DroneRacingEnv(gym.Env):
         self._current_obs = self._obs_builder.get_observation()
 
         # Check terminal conditions
-        # First check if gate was passed (from reward component)
-        single_obs = self._current_obs[-520:]
-        gate_centroid = single_obs[[518, 519]]
+        # Extract gate position info based on architecture version
+        if self._use_v2:
+            # V2: pose[0:6] contains (tx, ty, tz, rx, ry, rz)
+            # Gate position is in first 3 elements of pose
+            gate_pose = self._current_obs[0:6]
+        else:
+            # V1: gate_centroid is at indices [518, 519] of last frame
+            single_obs = self._current_obs[-520:]
+            gate_centroid = single_obs[[518, 519]]
 
         # Compute reward (also tracks gate passing internally)
         terminated, truncated, term_info = self._terminal.check(
@@ -382,6 +403,7 @@ class DroneRacingEnv(gym.Env):
 def make_env(
     checkpoint_path: str = "checkpoints/best_model.pt",
     device: str = "cuda",
+    use_v2: bool = False,
     **kwargs,
 ) -> DroneRacingEnv:
     """Factory function to create DroneRacingEnv.
@@ -389,8 +411,11 @@ def make_env(
     Convenience function for SB3 integration.
 
     Args:
-        checkpoint_path: Path to Phase 1 model checkpoint.
+        checkpoint_path: Path to model checkpoint.
+            V1: "checkpoints/best_model.pt"
+            V2: "checkpoints/best_model_v2.pt"
         device: Torch device.
+        use_v2: Use V2 architecture (150D hybrid state) instead of V1 (2080D).
         **kwargs: Additional arguments passed to DroneRacingEnv.
 
     Returns:
@@ -399,5 +424,31 @@ def make_env(
     return DroneRacingEnv(
         checkpoint_path=checkpoint_path,
         device=device,
+        use_v2=use_v2,
+        **kwargs,
+    )
+
+
+def make_env_v2(
+    checkpoint_path: str = "checkpoints/best_model_v2.pt",
+    device: str = "cuda",
+    **kwargs,
+) -> DroneRacingEnv:
+    """Factory function to create V2 DroneRacingEnv.
+
+    Convenience function for V2 architecture with mHC policy.
+
+    Args:
+        checkpoint_path: Path to V2 model checkpoint.
+        device: Torch device.
+        **kwargs: Additional arguments passed to DroneRacingEnv.
+
+    Returns:
+        Configured DroneRacingEnv with V2 architecture.
+    """
+    return make_env(
+        checkpoint_path=checkpoint_path,
+        device=device,
+        use_v2=True,
         **kwargs,
     )

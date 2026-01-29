@@ -2,11 +2,21 @@
 """Benchmark inference latency for perception models.
 
 Measures GPU inference time using CUDA events for accurate timing.
-Target: <10ms on RTX 4070 for real-time drone racing.
+
+Targets:
+    V1 (ResNet-18, 224x224):     <5ms mean, <10ms p99
+    V2 (ConvNeXt-Nano, 384x384): <2ms mean, <3ms p99
 
 Usage:
-    python scripts/benchmark_inference.py
-    python scripts/benchmark_inference.py --backbone mobilenetv3_large
+    # V1 benchmarks
+    python scripts/benchmark_inference.py --version v1
+    python scripts/benchmark_inference.py --version v1 --backbone mobilenetv3_large
+
+    # V2 benchmarks
+    python scripts/benchmark_inference.py --version v2
+    python scripts/benchmark_inference.py --version v2 --use-compile
+
+    # Compare all
     python scripts/benchmark_inference.py --compare-all
 """
 
@@ -15,8 +25,6 @@ from typing import Optional
 
 import numpy as np
 import torch
-
-from drone_racing.models.backbone import PerceptionModel, BackboneArch
 
 
 def benchmark_model(
@@ -93,13 +101,19 @@ def benchmark_model(
     }
 
 
-def format_results(name: str, results: dict, target_ms: float = 10.0) -> str:
+def format_results(
+    name: str,
+    results: dict,
+    target_mean_ms: float = 5.0,
+    target_p99_ms: float = 10.0,
+) -> str:
     """Format benchmark results for display.
 
     Args:
         name: Model name
         results: Results dictionary from benchmark_model
-        target_ms: Target latency in milliseconds
+        target_mean_ms: Target mean latency in milliseconds
+        target_p99_ms: Target P99 latency in milliseconds
 
     Returns:
         Formatted string
@@ -119,46 +133,69 @@ def format_results(name: str, results: dict, target_ms: float = 10.0) -> str:
     ]
 
     # Check against targets
-    mean_ok = results["mean_ms"] < target_ms / 2  # Target <5ms mean
-    p99_ok = results["p99_ms"] < target_ms  # Target <10ms p99
+    mean_ok = results["mean_ms"] < target_mean_ms
+    p99_ok = results["p99_ms"] < target_p99_ms
 
     if mean_ok and p99_ok:
-        lines.append(f"  Status: PASS (target: mean<{target_ms/2}ms, p99<{target_ms}ms)")
+        lines.append(f"  Status: PASS (target: mean<{target_mean_ms}ms, p99<{target_p99_ms}ms)")
     else:
-        lines.append(f"  Status: FAIL (target: mean<{target_ms/2}ms, p99<{target_ms}ms)")
+        lines.append(f"  Status: FAIL (target: mean<{target_mean_ms}ms, p99<{target_p99_ms}ms)")
         if not mean_ok:
-            lines.append(f"    - Mean latency exceeds {target_ms/2}ms")
+            lines.append(f"    - Mean latency exceeds {target_mean_ms}ms")
         if not p99_ok:
-            lines.append(f"    - P99 latency exceeds {target_ms}ms")
+            lines.append(f"    - P99 latency exceeds {target_p99_ms}ms")
 
     return "\n".join(lines)
+
+
+def create_v1_model(backbone: str = "resnet18", pretrained: bool = False):
+    """Create V1 perception model."""
+    from drone_racing.models.backbone import PerceptionModel
+    return PerceptionModel(arch=backbone, pretrained=pretrained)
+
+
+def create_v2_model(pretrained: bool = False, use_compile: bool = False):
+    """Create V2 perception model."""
+    from drone_racing.models.perception_v2 import PerceptionModelV2
+
+    model = PerceptionModelV2(pretrained=pretrained, image_size=384)
+
+    if use_compile and hasattr(torch, "compile"):
+        try:
+            model = torch.compile(model, mode="reduce-overhead")
+            print("  Applied torch.compile optimization")
+        except Exception as e:
+            print(f"  Warning: torch.compile failed: {e}")
+
+    return model
 
 
 def main():
     parser = argparse.ArgumentParser(description="Benchmark perception model inference")
     parser.add_argument(
+        "--version",
+        type=str,
+        default="v2",
+        choices=["v1", "v2"],
+        help="Model version to benchmark (v1=ResNet-18, v2=ConvNeXt-Nano)",
+    )
+    parser.add_argument(
         "--backbone",
         type=str,
         default="resnet18",
         choices=["resnet18", "mobilenetv3_large"],
-        help="Backbone architecture to benchmark",
+        help="V1 backbone architecture (ignored for V2)",
     )
     parser.add_argument(
         "--compare-all",
         action="store_true",
-        help="Benchmark all available backbones",
+        help="Benchmark all available models (V1 + V2)",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
         default=1,
         help="Batch size for inference",
-    )
-    parser.add_argument(
-        "--image-size",
-        type=int,
-        default=224,
-        help="Input image size",
     )
     parser.add_argument(
         "--warmup",
@@ -179,10 +216,9 @@ def main():
         help="Device to benchmark on",
     )
     parser.add_argument(
-        "--target-ms",
-        type=float,
-        default=10.0,
-        help="Target p99 latency in milliseconds",
+        "--use-compile",
+        action="store_true",
+        help="Use torch.compile optimization (V2 only)",
     )
 
     args = parser.parse_args()
@@ -197,22 +233,39 @@ def main():
         print(f"CUDA Version: {torch.version.cuda}")
 
     print(f"PyTorch Version: {torch.__version__}")
-    print(f"Input size: ({args.batch_size}, 3, {args.image_size}, {args.image_size})")
     print()
 
-    input_size = (args.batch_size, 3, args.image_size, args.image_size)
-
+    # Define models to benchmark
     if args.compare_all:
-        backbones = ["resnet18", "mobilenetv3_large"]
-    else:
-        backbones = [args.backbone]
+        models_to_benchmark = [
+            ("V1-ResNet18 (224x224)", "v1", "resnet18", 224, 5.0, 10.0),
+            ("V1-MobileNetV3 (224x224)", "v1", "mobilenetv3_large", 224, 5.0, 10.0),
+            ("V2-ConvNeXt-Nano (384x384)", "v2", None, 384, 2.0, 3.0),
+        ]
+    elif args.version == "v1":
+        models_to_benchmark = [
+            (f"V1-{args.backbone} (224x224)", "v1", args.backbone, 224, 5.0, 10.0),
+        ]
+    else:  # v2
+        name = "V2-ConvNeXt-Nano (384x384)"
+        if args.use_compile:
+            name += " [compiled]"
+        models_to_benchmark = [
+            (name, "v2", None, 384, 2.0, 3.0),
+        ]
 
     all_results = {}
 
-    for backbone in backbones:
-        print(f"\nBenchmarking {backbone}...")
+    for name, version, backbone, image_size, target_mean, target_p99 in models_to_benchmark:
+        print(f"\nBenchmarking {name}...")
 
-        model = PerceptionModel(arch=backbone, pretrained=False)
+        input_size = (args.batch_size, 3, image_size, image_size)
+        print(f"  Input size: {input_size}")
+
+        if version == "v1":
+            model = create_v1_model(backbone=backbone, pretrained=False)
+        else:
+            model = create_v2_model(pretrained=False, use_compile=args.use_compile)
 
         results = benchmark_model(
             model,
@@ -222,8 +275,12 @@ def main():
             device=args.device,
         )
 
-        all_results[backbone] = results
-        print(format_results(backbone, results, target_ms=args.target_ms))
+        all_results[name] = {
+            **results,
+            "target_mean": target_mean,
+            "target_p99": target_p99,
+        }
+        print(format_results(name, results, target_mean_ms=target_mean, target_p99_ms=target_p99))
 
         # Clear GPU memory between models
         del model
@@ -232,17 +289,22 @@ def main():
 
     # Summary comparison if multiple models
     if len(all_results) > 1:
-        print("\n" + "=" * 50)
+        print("\n" + "=" * 70)
         print("SUMMARY COMPARISON")
-        print("=" * 50)
-        print(f"{'Model':<20} {'Mean (ms)':<12} {'P99 (ms)':<12} {'Status'}")
-        print("-" * 50)
+        print("=" * 70)
+        print(f"{'Model':<35} {'Mean (ms)':<12} {'P99 (ms)':<12} {'Status'}")
+        print("-" * 70)
 
         for name, results in all_results.items():
-            mean_ok = results["mean_ms"] < args.target_ms / 2
-            p99_ok = results["p99_ms"] < args.target_ms
+            mean_ok = results["mean_ms"] < results["target_mean"]
+            p99_ok = results["p99_ms"] < results["target_p99"]
             status = "PASS" if (mean_ok and p99_ok) else "FAIL"
-            print(f"{name:<20} {results['mean_ms']:<12.2f} {results['p99_ms']:<12.2f} {status}")
+            print(f"{name:<35} {results['mean_ms']:<12.2f} {results['p99_ms']:<12.2f} {status}")
+
+        print("=" * 70)
+        print("\nTargets:")
+        print("  V1 (ResNet-18, 224x224):     mean < 5ms,  p99 < 10ms")
+        print("  V2 (ConvNeXt-Nano, 384x384): mean < 2ms,  p99 < 3ms")
 
 
 if __name__ == "__main__":

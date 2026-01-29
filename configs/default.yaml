@@ -19,7 +19,7 @@ data:
   tii_racing_enabled: true
   tii_racing_subsample: 1
 
-# Model architecture
+# Model architecture (V1 - Legacy)
 model:
   backbone: "resnet18"  # Options: resnet18, mobilenetv3_large
   pretrained: true
@@ -27,7 +27,16 @@ model:
   feature_dim: 512  # 512 for resnet18, 1280 for mobilenetv3_large
   enable_gate_head: true  # Multi-task: delta-pose + gate centroid prediction
 
-# Phase 1: Perception pretraining
+# Model architecture (V2 - Modern Hybrid)
+model_v2:
+  backbone: "convnext_nano"  # ConvNeXt-Nano via timm
+  pretrained: true
+  image_size: 384  # Larger for better corner detection
+  feature_dim: 640  # ConvNeXt-Nano output
+  latent_dim: 128  # Latent context dimension
+  focal_length: 500.0  # Camera focal length for EPro-PnP
+
+# Phase 1: Perception pretraining (V1)
 phase1:
   epochs: 50
   batch_size: 32
@@ -49,18 +58,46 @@ phase1:
   log_interval: 100  # Log every N batches
   save_interval: 5   # Save checkpoint every N epochs
 
-# Phase 2: Control (stub)
-phase2:
-  epochs: 100
-  batch_size: 16
-  sequence_length: 8
-  learning_rate: 5.0e-5
-
-# Phase 3: Racing (stub)
-phase3:
+# Phase 1: Perception pretraining (V2 - Modern Hybrid)
+phase1_v2:
   epochs: 50
-  batch_size: 8
-  learning_rate: 1.0e-5
+  batch_size: 16  # Smaller due to larger images (384x384)
+  learning_rate: 1.0e-4
+  weight_decay: 1.0e-5
+  warmup_epochs: 5
+  early_stopping_patience: 10
+
+  # Multi-task loss weights
+  corner_loss_weight: 1.0  # Corner regression (MSE)
+  pose_loss_weight: 0.5  # EPro-PnP reprojection (smooth L1)
+  conf_loss_weight: 0.2  # Confidence calibration (BCE)
+  latent_reg_weight: 0.1  # Latent variance maximization
+
+  save_interval: 5
+
+# RL Training (mHC Policy)
+rl:
+  # PPO hyperparameters
+  total_timesteps: 1_000_000
+  learning_rate: 3.0e-4
+  n_steps: 2048
+  batch_size: 64
+  n_epochs: 10
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+  ent_coef: 0.01
+
+  # mHC Policy architecture
+  policy: "mhc"  # Options: mlp, mhc
+  mhc_hidden_dim: 256
+  mhc_num_streams: 4
+  mhc_num_layers: 3
+  mhc_sinkhorn_iters: 5
+  mhc_sinkhorn_tau: 0.1
+
+  # Environment
+  use_v2: true  # Use V2 architecture (150D hybrid state)
 
 # Synchronization
 sync:

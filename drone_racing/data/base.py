@@ -42,6 +42,10 @@ class DroneSample:
     gate_centroid: Optional[torch.Tensor] = None  # [2] - (cx, cy) in [0, 1]
     gate_visible: bool = False  # Whether a gate is visible in the frame
 
+    # Optional: gate corners for V2 architecture (full corner detection)
+    gate_corners: Optional[torch.Tensor] = None  # [4, 2] - tl, tr, br, bl in [0, 1]
+    corner_visibility: Optional[torch.Tensor] = None  # [4] - per-corner visibility flags
+
 
 class DroneDataset(Dataset, ABC):
     """Abstract base class for drone racing datasets.
@@ -181,5 +185,20 @@ def collate_drone_samples(samples: list[DroneSample]) -> dict[str, torch.Tensor]
         else:
             gate_centroids.append(torch.zeros(2))
     batch["gate_centroid"] = torch.stack(gate_centroids)
+
+    # V2: Gate corners and per-corner visibility (for corner detection head)
+    gate_corners = []
+    corner_visibility = []
+    for s in samples:
+        if s.gate_corners is not None:
+            gate_corners.append(s.gate_corners)
+        else:
+            gate_corners.append(torch.zeros(4, 2))
+        if s.corner_visibility is not None:
+            corner_visibility.append(s.corner_visibility)
+        else:
+            corner_visibility.append(torch.zeros(4))
+    batch["gate_corners"] = torch.stack(gate_corners)
+    batch["corner_visibility"] = torch.stack(corner_visibility)
 
     return batch

@@ -30,8 +30,10 @@ class SpatialAttention(nn.Module):
         self.spatial_size = spatial_size
         self.temperature = temperature
 
-        # Create coordinate grids (normalized to [0, 1])
-        coords = torch.linspace(0, 1, spatial_size)
+        # Create coordinate grids using CENTER-PIXEL coordinates
+        # Each grid cell (i,j) maps to the center of that cell: (i+0.5)/size
+        # This correctly accounts for 32x downsampling from 384x384 input
+        coords = (torch.arange(spatial_size, dtype=torch.float32) + 0.5) / spatial_size
         grid_y, grid_x = torch.meshgrid(coords, coords, indexing="ij")
         self.register_buffer("grid_x", grid_x.flatten())
         self.register_buffer("grid_y", grid_y.flatten())

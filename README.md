@@ -188,17 +188,30 @@ Train via notebook: `notebooks/03_train_phase1.ipynb`
 **Datasets:**
 - TII-Racing (~92k samples) - WITH 4-corner gate labels (primary)
 - EuRoC (~6.6k samples) - no gate labels (visual diversity)
-- UZH-FPV - no gate labels (high-speed FPV)
+- UZH-FPV (~24k samples) - no gate labels (high-speed FPV)
 
 Samples without gate labels have zero visibility, so they contribute to latent regularization but not corner/pose/conf losses.
 
-**Multi-task Loss:**
-```
-loss = corner_weight × MSE(corners, visibility-weighted)
-     + pose_weight × smoothL1(reprojection)
-     + conf_weight × BCE(confidence)
-     + latent_weight × variance_regularization
-```
+**Loss Weights:**
+
+| Loss | Weight | Formula | Purpose |
+|------|--------|---------|---------|
+| Corner | 1.0 | MSE on [0,1] coords, visibility-weighted | Primary: gate corner detection |
+| Pose | 0.5 | Smooth L1 on normalized reprojection error | EPro-PnP 6-DoF pose |
+| Confidence | 0.2 | BCE(pred_conf, visibility) | Corner visibility calibration |
+| Latent (VICReg) | 1.0 | variance_hinge + covariance_penalty | Decorrelated feature learning |
+
+**Total loss:** `L = 1.0×corner + 0.5×pose + 0.2×conf + 1.0×latent`
+
+**VICReg Latent Regularization:**
+- **Variance term**: Hinge loss encouraging std ≥ 1 per dimension
+- **Covariance term**: Penalizes correlations between latent dimensions
+- Learns independent, informative features vs simple variance maximization
+
+**LR Schedule:**
+- Optimizer: AdamW (lr=1e-4, weight_decay=1e-5)
+- Scheduler: ReduceLROnPlateau (factor=0.5, patience=3, min_lr=1e-6)
+- Early stopping: patience=10 epochs
 
 **Output:** `checkpoints/best_model_v2.pt`
 

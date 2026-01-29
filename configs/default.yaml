@@ -71,7 +71,7 @@ phase1_v2:
   corner_loss_weight: 1.0  # Corner regression (MSE)
   pose_loss_weight: 0.5  # EPro-PnP reprojection (smooth L1)
   conf_loss_weight: 0.2  # Confidence calibration (BCE)
-  latent_reg_weight: 0.1  # Latent variance maximization
+  latent_reg_weight: 1.0  # VICReg latent regularization (decorrelated features)
 
   save_interval: 5
 

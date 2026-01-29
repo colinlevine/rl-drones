@@ -90,6 +90,39 @@ class PerceptionBackbone(nn.Module):
         return self.forward(x)
 
 
+class GateHead(nn.Module):
+    """Head for gate centroid prediction.
+
+    Predicts (cx, cy) normalized image coordinates of gate center.
+    """
+
+    def __init__(self, feature_dim: int, hidden_dim: int = 128):
+        """Initialize gate prediction head.
+
+        Args:
+            feature_dim: Input feature dimension from backbone
+            hidden_dim: Hidden layer dimension
+        """
+        super().__init__()
+        self.head = nn.Sequential(
+            nn.Linear(feature_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, 2),  # (cx, cy) normalized 0-1
+            nn.Sigmoid(),  # Clamp to valid image coords
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """Predict gate centroid from features.
+
+        Args:
+            features: Feature tensor of shape [B, feature_dim]
+
+        Returns:
+            Gate centroid tensor of shape [B, 2] (cx, cy in [0, 1])
+        """
+        return self.head(features)
+
+
 class PerceptionHead(nn.Module):
     """Head for delta-pose prediction in Phase 1 pretraining.
 
@@ -127,13 +160,17 @@ class PerceptionHead(nn.Module):
 
 
 class PerceptionModel(nn.Module):
-    """Combined backbone + head for Phase 1 perception pretraining."""
+    """Combined backbone + heads for Phase 1 perception pretraining.
+
+    Supports multi-task learning with optional gate centroid prediction.
+    """
 
     def __init__(
         self,
         arch: BackboneArch = "resnet18",
         pretrained: bool = True,
         hidden_dim: int = 256,
+        enable_gate_head: bool = False,
     ):
         """Initialize perception model.
 
@@ -141,6 +178,7 @@ class PerceptionModel(nn.Module):
             arch: Backbone architecture
             pretrained: Whether to use pretrained backbone
             hidden_dim: Hidden dimension for pose head
+            enable_gate_head: Whether to add gate centroid prediction head
         """
         super().__init__()
         self.backbone = PerceptionBackbone(arch=arch, pretrained=pretrained)
@@ -148,18 +186,24 @@ class PerceptionModel(nn.Module):
             feature_dim=self.backbone.feature_dim,
             hidden_dim=hidden_dim,
         )
+        self.gate_head = GateHead(
+            feature_dim=self.backbone.feature_dim,
+        ) if enable_gate_head else None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass: image -> delta pose prediction.
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Forward pass: image -> predictions dict.
 
         Args:
             x: Input image tensor [B, 3, H, W]
 
         Returns:
-            Delta pose prediction [B, 6]
+            Dict with 'delta_pose' [B, 6] and optionally 'gate_centroid' [B, 2]
         """
         features = self.backbone(x)
-        return self.pose_head(features)
+        output = {"delta_pose": self.pose_head(features)}
+        if self.gate_head is not None:
+            output["gate_centroid"] = self.gate_head(features)
+        return output
 
     def get_backbone(self) -> PerceptionBackbone:
         """Get the backbone for transfer to Phase 2."""

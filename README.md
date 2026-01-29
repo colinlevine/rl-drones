@@ -1,7 +1,10 @@
 # AI Grand Prix - Autonomous Drone Racing Framework
 
 ## Overview
+
 Build a modular 3-phase training pipeline for high-speed autonomous drone racing targeting <10ms inference on RTX 4070.
+
+**Current Status:** Phase 1 implementation complete with multi-task learning (delta-pose + gate detection).
 
 ---
 
@@ -13,163 +16,188 @@ ai-drone/
 ├── configs/
 │   └── default.yaml           # Hyperparameters, paths, model config
 ├── drone_racing/
-│   ├── __init__.py
 │   ├── models/
-│   │   ├── __init__.py
-│   │   ├── backbone.py        # CNN backbones (ResNet-18, MobileNetV3)
-│   │   ├── temporal.py        # Causal Transformer head
-│   │   ├── fusion.py          # State vector fusion layer
-│   │   └── full_model.py      # Complete racing model assembly
+│   │   ├── backbone.py        # CNN backbones + GateHead for multi-task
+│   │   ├── temporal.py        # Causal Transformer head (stub)
+│   │   ├── fusion.py          # State vector fusion layer (stub)
+│   │   └── full_model.py      # Complete racing model assembly (stub)
 │   ├── data/
-│   │   ├── __init__.py
-│   │   ├── base.py            # Abstract dataset interface
+│   │   ├── base.py            # DroneSample dataclass, collate function
 │   │   ├── euroc.py           # EuRoC MAV dataset loader
-│   │   ├── uzh_fpv.py         # UZH-FPV dataset loader
-│   │   ├── transforms.py      # Image augmentations
+│   │   ├── uzh_fpv.py         # UZH-FPV dataset loader (auto-discovery)
+│   │   ├── tii_racing.py      # TII-Racing dataset with gate labels
+│   │   ├── calibration.py     # Camera calibration loaders
+│   │   ├── transforms.py      # Image augmentations + undistortion
 │   │   └── sync.py            # Timestamp synchronization utilities
 │   └── training/
-│       ├── __init__.py
-│       ├── phase1_perception.py   # Self-supervised pretraining
+│       ├── phase1_perception.py   # Multi-task pretraining (pose + gate)
 │       ├── phase2_control.py      # Behavioral cloning (stub)
 │       └── phase3_racing.py       # Goal-driven fine-tuning (stub)
 ├── scripts/
 │   ├── train_perception.py    # Entry point for Phase 1
+│   ├── benchmark_inference.py # Latency benchmarking
 │   ├── export_onnx.py         # ONNX/TensorRT export
 │   └── download_datasets.py   # Dataset download helper
+├── notebooks/
+│   ├── 01_visual_validation.ipynb  # Data visualization
+│   ├── 02_latency_benchmark.ipynb  # Inference timing
+│   └── 03_train_phase1.ipynb       # Interactive training
 └── tests/
     └── test_dataloader.py
 ```
 
 ---
 
-## Phase 1: Perception Pretraining (Full Implementation)
+## Phase 1: Multi-Task Perception Pretraining
 
-### 1. Dataset Loaders
+### Architecture
 
-**EuRoC MAV Format:**
 ```
-mav0/
-├── cam0/
-│   └── data/           # PNG images named by timestamp (ns)
-│   └── data.csv        # timestamp, filename
-├── imu0/
-│   └── data.csv        # timestamp, gx, gy, gz, ax, ay, az
-└── state_groundtruth_estimate0/
-    └── data.csv        # timestamp, px, py, pz, qw, qx, qy, qz, vx, vy, vz, ...
-```
-
-**UZH-FPV Format:**
-- Images: PNG files with nanosecond timestamps
-- Ground truth: TUM format (timestamp tx ty tz qx qy qz qw)
-- IMU: timestamp, angular_velocity (3), linear_acceleration (3)
-
-**Synchronization Strategy:**
-- Use ground truth timestamps as anchors
-- Find nearest image within 10ms tolerance
-- Interpolate IMU to image timestamps (200Hz IMU -> ~30Hz images)
-
-### 2. Model Architecture
-
-**Backbone (backbone.py):**
-```python
-class PerceptionBackbone(nn.Module):
-    """Swappable CNN feature extractor."""
-    def __init__(self, arch: str = "resnet18", pretrained: bool = True):
-        # Returns [B, 512] feature vector for resnet18
-        # Returns [B, 1280] for mobilenetv3_large
+                    ┌─────────────────┐
+   Image ──────────►│  ResNet-18      │──────► Features (512D)
+                    │  Backbone       │              │
+                    └─────────────────┘              │
+                                                     ├──► Pose Head ──► delta_pose [6]
+                                                     │    (tx, ty, tz, rx, ry, rz)
+                                                     │
+                                                     └──► Gate Head ──► gate_centroid [2]
+                                                          (cx, cy normalized)
 ```
 
-**Self-Supervised Pretraining Task:**
-- **Input:** Single image (224x224)
-- **Output:** Predict delta-pose to next frame (6-DoF: tx, ty, tz, rx, ry, rz)
-- **Loss:** Smooth L1 loss on relative pose
+**Multi-task learning benefits:**
+- Shared features help the backbone learn racing-relevant pixels
+- Gate centroid provides "gate proximity" for RL observation vector
+- Cuts RL convergence time by pre-training gate awareness
 
-This teaches the backbone to encode motion-relevant features without needing control labels.
+### Datasets
 
-### 3. Training Loop (phase1_perception.py)
+| Dataset | Samples | Gate Labels | Use Case |
+|---------|---------|-------------|----------|
+| EuRoC MAV | ~3k | No | General drone motion |
+| UZH-FPV | ~15k+ | No | High-speed FPV flight |
+| TII-Racing | ~50k+ | Yes | Racing with gates |
+
+**Data loading features:**
+- Auto-discovery: Empty sequence list loads all valid sequences
+- Subsampling: `subsample_rate` for faster prototyping
+- Fisheye support: Automatic equidistant lens undistortion for UZH-FPV
+
+### Training
 
 ```python
-# Mixed precision training for RTX 4070 Tensor Cores
-scaler = torch.amp.GradScaler('cuda')
+# Multi-task loss
+pose_loss = smooth_l1_loss(delta_pose_pred, delta_pose_gt)
 
-for batch in dataloader:
-    with torch.amp.autocast('cuda', dtype=torch.float16):
-        features = backbone(images)
-        delta_pose_pred = pose_head(features)
-        loss = smooth_l1_loss(delta_pose_pred, delta_pose_gt)
-
-    scaler.scale(loss).backward()
-    scaler.step(optimizer)
-    scaler.update()
+# Gate loss only computed when labels available
+if gate_visible.any():
+    gate_loss = mse_loss(gate_centroid_pred, gate_centroid_gt)
+    loss = pose_loss + gate_loss_weight * gate_loss
 ```
 
-### 4. Key Design Decisions
+**Key hyperparameters (configs/default.yaml):**
+```yaml
+model:
+  backbone: "resnet18"
+  enable_gate_head: true
 
-| Decision | Choice | Rationale |
-|----------|--------|-----------|
-| Backbone | **ResNet-18** | Good speed/accuracy tradeoff, 11M params, ~3ms inference |
-| Image size | 224x224 | Standard, fits TensorRT optimizations |
-| Pretraining task | Delta-pose prediction | Self-supervised, teaches motion encoding |
-| Precision | FP16 mixed | Leverages Tensor Cores, 2x throughput |
+phase1:
+  epochs: 50
+  batch_size: 32
+  learning_rate: 1.0e-4
+  gate_loss_weight: 0.5
+  early_stopping_patience: 7
+```
+
+### Inference Performance
+
+Benchmarked on RTX 4070 (224x224 input):
+
+| Model | Mean | P99 | Status |
+|-------|------|-----|--------|
+| ResNet-18 | 1.6ms | 1.7ms | PASS |
+| MobileNetV3-Large | 4.0ms | 4.3ms | PASS |
+
+Target: <5ms mean, <10ms P99
 
 ---
 
-## Phase 2 & 3: Stubs for Future Implementation
+## Quick Start
+
+### 1. Download Datasets
+
+```bash
+# All datasets (EuRoC + UZH-FPV + TII-Racing)
+python scripts/download_datasets.py
+
+# Individual datasets
+python scripts/download_datasets.py --euroc-only
+python scripts/download_datasets.py --uzh-only
+python scripts/download_datasets.py --tii-racing
+
+# Just calibration files (for existing UZH-FPV)
+python scripts/download_datasets.py --calib-only
+```
+
+### 2. Run Training
+
+**Via notebook (recommended for experimentation):**
+```bash
+jupyter notebook notebooks/03_train_phase1.ipynb
+```
+
+**Via script:**
+```bash
+python scripts/train_perception.py --config configs/default.yaml
+```
+
+### 3. Verify Results
+
+- Checkpoints saved to `checkpoints/`
+- Best model: `checkpoints/best_model.pt`
+- Training history available via `trainer.get_history_df()`
+
+---
+
+## Phase 2 & 3: Future Implementation
 
 ### Phase 2: Control (Behavioral Cloning)
 - Load frozen backbone from Phase 1
-- Add temporal transformer head
-- Train on DCL game logs: `(image_seq, state) -> action`
-- Dataset format TBD based on DCL export
+- Add temporal transformer head for sequence modeling
+- Train on expert demonstrations: `(image_seq, state) -> action`
+- Gate centroid from Phase 1 feeds into observation vector
 
-### Phase 3: Racing
-- Fine-tune full model with goal conditioning
+### Phase 3: Racing (RL Fine-tuning)
+- Fine-tune with goal conditioning
 - Add relative gate position to state vector
-- Competition-specific adjustments
+- RL loop with pre-trained gate awareness for faster convergence
 
 ---
 
-## Files to Create
+## Configuration
 
-### Immediate (Phase 1):
-1. `pyproject.toml` - Dependencies: torch, torchvision, numpy, pandas, pillow, pyyaml, tqdm
-2. `configs/default.yaml` - Training hyperparameters
-3. `drone_racing/models/backbone.py` - CNN backbones with `get_features()` method
-4. `drone_racing/data/base.py` - Abstract `DroneDataset` class
-5. `drone_racing/data/euroc.py` - EuRoC loader with sync
-6. `drone_racing/data/uzh_fpv.py` - UZH-FPV loader with sync
-7. `drone_racing/data/sync.py` - Timestamp interpolation utilities
-8. `drone_racing/data/transforms.py` - Augmentation pipeline
-9. `drone_racing/training/phase1_perception.py` - Training loop
-10. `scripts/train_perception.py` - CLI entry point
+Key config sections in `configs/default.yaml`:
 
-### Stubs:
-11. `drone_racing/models/temporal.py` - Transformer head interface
-12. `drone_racing/models/fusion.py` - State fusion interface
-13. `drone_racing/models/full_model.py` - Assembly for Phase 2/3
-14. `drone_racing/training/phase2_control.py` - Placeholder
-15. `drone_racing/training/phase3_racing.py` - Placeholder
+```yaml
+data:
+  root: "../datasets"
+  uzh_fpv_sequences: []      # Empty = auto-discover all
+  uzh_fpv_subsample: 1       # 1 = all frames, 2 = every 2nd
+  tii_racing_enabled: true
+  tii_racing_subsample: 1
 
----
+model:
+  backbone: "resnet18"
+  enable_gate_head: true     # Multi-task learning
 
-## Verification
+calibration:
+  undistort: true            # Lens correction
+  alpha: 0.0                 # 0 = no black pixels
 
-1. **Unit test:** Load a sample from each dataset, verify shapes
-2. **Training smoke test:** Run 10 iterations, verify loss decreases
-3. **Export test:** Export backbone to ONNX, verify output shape
-4. **Inference benchmark:** Measure backbone latency on RTX 4070 (target <5ms)
-
----
-
-## Dataset Download
-
-The `scripts/download_datasets.py` script will:
-1. Download EuRoC sequences (MH_01_easy, MH_02_easy, V1_01_easy) from ASL ETH
-2. Download UZH-FPV sequences (indoor_forward_3, indoor_45_2) from UZH
-3. Extract to `~/datasets/euroc/` and `~/datasets/uzh_fpv/`
-4. Verify checksums
-
-Default data root: `~/datasets/` (configurable via `configs/default.yaml`)
+hardware:
+  device: "cuda"
+  mixed_precision: true      # FP16 for Tensor Cores
+  num_workers: 4
+```
 
 ---
 
@@ -185,7 +213,19 @@ dependencies = [
     "pillow>=10.0.0",
     "pyyaml>=6.0",
     "tqdm>=4.65.0",
-    "scipy>=1.11.0",  # For quaternion/rotation utilities
-    "requests>=2.31.0",  # For dataset downloads
+    "scipy>=1.11.0",
+    "requests>=2.31.0",
+    "opencv-python>=4.8.0",  # For undistortion
 ]
 ```
+
+---
+
+## Verification Checklist
+
+- [x] Unit test: Load samples from each dataset, verify shapes
+- [x] Latency benchmark: ResNet-18 <5ms on RTX 4070
+- [x] Undistortion: Fisheye correction for UZH-FPV
+- [x] Multi-task: Gate head predicts centroids on TII-Racing
+- [ ] Full training: 50 epochs with early stopping
+- [ ] ONNX export: Verify inference parity

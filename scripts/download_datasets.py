@@ -4,17 +4,20 @@
 Downloads:
 - EuRoC MAV sequences from ETH Research Collection (bulk packages)
 - UZH-FPV sequences from UZH (with camera calibration files)
+- TII-Racing dataset from GitHub (with gate labels)
 
 Usage:
     python scripts/download_datasets.py
     python scripts/download_datasets.py --data-root ~/my_datasets
     python scripts/download_datasets.py --euroc-only
     python scripts/download_datasets.py --uzh-only
+    python scripts/download_datasets.py --tii-racing  # TII-Racing dataset
     python scripts/download_datasets.py --calib-only  # Just calibration for existing sequences
 """
 
 import argparse
 import shutil
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -22,6 +25,10 @@ from typing import Optional
 
 import requests
 from tqdm import tqdm
+
+
+# TII-Racing dataset
+TII_RACING_REPO = "https://github.com/tii-racing/drone-racing-dataset.git"
 
 
 # EuRoC MAV dataset - distributed as bulk packages from ETH Research Collection
@@ -440,6 +447,76 @@ def download_uzh_fpv_calibration(data_root: Path, sequences: Optional[list] = No
     print("\nUZH-FPV calibration download complete!")
 
 
+def download_tii_racing(data_root: Path) -> None:
+    """Download TII-Racing dataset from GitHub.
+
+    Clones the repository and runs the data_downloader.sh script to fetch
+    the actual flight data.
+
+    Args:
+        data_root: Root data directory
+    """
+    tii_dir = data_root / "tii_racing"
+
+    # Check if already exists
+    if tii_dir.exists() and (tii_dir / "data").exists():
+        print("TII-Racing dataset already exists, skipping download")
+        return
+
+    print("\nDownloading TII-Racing dataset...")
+    print(f"Destination: {tii_dir}")
+    print(f"Repository: {TII_RACING_REPO}")
+
+    # Clone repository
+    if not tii_dir.exists():
+        print("\nCloning repository...")
+        result = subprocess.run(
+            ["git", "clone", TII_RACING_REPO, str(tii_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            print(f"Failed to clone repository: {result.stderr}")
+            return
+        print("Repository cloned successfully")
+    else:
+        print("Repository already cloned")
+
+    # Install requirements
+    requirements_path = tii_dir / "requirements.txt"
+    if requirements_path.exists():
+        print("\nInstalling requirements...")
+        subprocess.run(
+            ["pip", "install", "-q", "-r", str(requirements_path)],
+            capture_output=True,
+        )
+
+    # Run data downloader script
+    downloader_script = tii_dir / "data_downloader.sh"
+    if downloader_script.exists():
+        print("\nRunning data downloader (this may take a while)...")
+        print("Note: This downloads flight data from cloud storage")
+
+        # Make script executable
+        downloader_script.chmod(0o755)
+
+        # Run from tii_dir
+        result = subprocess.run(
+            ["bash", str(downloader_script)],
+            cwd=str(tii_dir),
+            capture_output=False,  # Show output
+        )
+        if result.returncode != 0:
+            print("Warning: data_downloader.sh may have encountered issues")
+            print("You can run it manually from:", tii_dir)
+    else:
+        print(f"Warning: data_downloader.sh not found at {downloader_script}")
+        print("You may need to download data manually")
+
+    print("\nTII-Racing download complete!")
+    print(f"Data location: {tii_dir}")
+
+
 def main():
     """Main entry point."""
     parser = argparse.ArgumentParser(
@@ -472,6 +549,11 @@ def main():
         action="store_true",
         help="Only download calibration files (for existing UZH-FPV sequences)",
     )
+    parser.add_argument(
+        "--tii-racing",
+        action="store_true",
+        help="Download TII-Racing dataset (with gate labels)",
+    )
 
     args = parser.parse_args()
 
@@ -485,10 +567,13 @@ def main():
     elif args.uzh_only:
         download_uzh_fpv(data_root, args.sequences)
         download_uzh_fpv_calibration(data_root, args.sequences)
+    elif args.tii_racing:
+        download_tii_racing(data_root)
     else:
         download_euroc(data_root)
         download_uzh_fpv(data_root, args.sequences)
         download_uzh_fpv_calibration(data_root, args.sequences)
+        download_tii_racing(data_root)
 
     print("\nDownload complete!")
     print(f"Data saved to: {data_root}")

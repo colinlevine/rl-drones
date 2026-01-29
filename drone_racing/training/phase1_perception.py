@@ -21,6 +21,7 @@ from ..models.backbone import PerceptionModel, BackboneArch
 from ..data.base import DroneSample, collate_drone_samples
 from ..data.euroc import EuRoCDataset
 from ..data.uzh_fpv import UZHFPVDataset
+from ..data.tii_racing import TIIRacingDataset
 from ..data.transforms import get_train_transforms, get_val_transforms, UndistortTransform
 
 
@@ -40,6 +41,7 @@ class PerceptionTrainer:
         mixed_precision: bool = True,
         checkpoint_dir: str = "checkpoints",
         log_interval: int = 100,
+        gate_loss_weight: float = 0.5,
     ):
         """Initialize trainer.
 
@@ -55,7 +57,9 @@ class PerceptionTrainer:
             mixed_precision: Whether to use FP16 mixed precision
             checkpoint_dir: Directory for saving checkpoints
             log_interval: Log every N batches
+            gate_loss_weight: Weight for gate centroid loss (multi-task learning)
         """
+        self.gate_loss_weight = gate_loss_weight
         self.model = model.to(device)
         self.train_loader = train_loader
         self.val_loader = val_loader
@@ -109,7 +113,10 @@ class PerceptionTrainer:
         """
         self.model.train()
         total_loss = 0.0
+        total_pose_loss = 0.0
+        total_gate_loss = 0.0
         num_batches = 0
+        num_gate_batches = 0
 
         pbar = tqdm(self.train_loader, desc=f"Epoch {self.current_epoch}")
 
@@ -117,21 +124,46 @@ class PerceptionTrainer:
             # Move data to device
             images = batch["image"].to(self.device)
             delta_pose_gt = batch["delta_pose"].to(self.device)
+            gate_visible = batch["gate_visible"].to(self.device)
+            gate_centroid_gt = batch["gate_centroid"].to(self.device)
 
             # Forward pass with mixed precision
             self.optimizer.zero_grad()
 
             if self.mixed_precision:
                 with torch.amp.autocast("cuda", dtype=torch.float16):
-                    delta_pose_pred = self.model(images)
-                    loss = F.smooth_l1_loss(delta_pose_pred, delta_pose_gt)
+                    outputs = self.model(images)
+                    delta_pose_pred = outputs["delta_pose"]
+                    pose_loss = F.smooth_l1_loss(delta_pose_pred, delta_pose_gt)
+
+                    # Gate loss (only when labels available)
+                    loss = pose_loss
+                    gate_loss = None
+                    if self.model.gate_head is not None and gate_visible.any():
+                        gate_mask = gate_visible
+                        gate_pred = outputs["gate_centroid"][gate_mask]
+                        gate_gt = gate_centroid_gt[gate_mask]
+                        gate_loss = F.mse_loss(gate_pred, gate_gt)
+                        loss = pose_loss + self.gate_loss_weight * gate_loss
 
                 self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
-                delta_pose_pred = self.model(images)
-                loss = F.smooth_l1_loss(delta_pose_pred, delta_pose_gt)
+                outputs = self.model(images)
+                delta_pose_pred = outputs["delta_pose"]
+                pose_loss = F.smooth_l1_loss(delta_pose_pred, delta_pose_gt)
+
+                # Gate loss (only when labels available)
+                loss = pose_loss
+                gate_loss = None
+                if self.model.gate_head is not None and gate_visible.any():
+                    gate_mask = gate_visible
+                    gate_pred = outputs["gate_centroid"][gate_mask]
+                    gate_gt = gate_centroid_gt[gate_mask]
+                    gate_loss = F.mse_loss(gate_pred, gate_gt)
+                    loss = pose_loss + self.gate_loss_weight * gate_loss
+
                 loss.backward()
                 self.optimizer.step()
 
@@ -139,18 +171,31 @@ class PerceptionTrainer:
 
             # Track metrics
             total_loss += loss.item()
+            total_pose_loss += pose_loss.item()
+            if gate_loss is not None:
+                total_gate_loss += gate_loss.item()
+                num_gate_batches += 1
             num_batches += 1
             self.global_step += 1
 
             # Update progress bar
             if batch_idx % self.log_interval == 0:
-                pbar.set_postfix({
+                postfix = {
                     "loss": f"{loss.item():.4f}",
                     "lr": f"{self.scheduler.get_last_lr()[0]:.2e}",
-                })
+                }
+                if gate_loss is not None:
+                    postfix["gate"] = f"{gate_loss.item():.4f}"
+                pbar.set_postfix(postfix)
 
-        avg_loss = total_loss / num_batches
-        return {"train_loss": avg_loss}
+        metrics = {
+            "train_loss": total_loss / num_batches,
+            "train_pose_loss": total_pose_loss / num_batches,
+        }
+        if num_gate_batches > 0:
+            metrics["train_gate_loss"] = total_gate_loss / num_gate_batches
+
+        return metrics
 
     @torch.no_grad()
     def validate(self) -> dict:
@@ -166,18 +211,23 @@ class PerceptionTrainer:
         total_loss = 0.0
         total_trans_error = 0.0
         total_rot_error = 0.0
+        total_gate_loss = 0.0
         num_batches = 0
+        num_gate_batches = 0
 
         for batch in tqdm(self.val_loader, desc="Validation"):
             images = batch["image"].to(self.device)
             delta_pose_gt = batch["delta_pose"].to(self.device)
+            gate_visible = batch["gate_visible"].to(self.device)
+            gate_centroid_gt = batch["gate_centroid"].to(self.device)
 
             if self.mixed_precision:
                 with torch.amp.autocast("cuda", dtype=torch.float16):
-                    delta_pose_pred = self.model(images)
+                    outputs = self.model(images)
             else:
-                delta_pose_pred = self.model(images)
+                outputs = self.model(images)
 
+            delta_pose_pred = outputs["delta_pose"]
             loss = F.smooth_l1_loss(delta_pose_pred, delta_pose_gt)
             total_loss += loss.item()
 
@@ -191,13 +241,27 @@ class PerceptionTrainer:
 
             total_trans_error += trans_error.item()
             total_rot_error += rot_error.item()
+
+            # Gate error if available
+            if self.model.gate_head is not None and gate_visible.any():
+                gate_mask = gate_visible
+                gate_pred = outputs["gate_centroid"][gate_mask]
+                gate_gt = gate_centroid_gt[gate_mask]
+                gate_loss = F.mse_loss(gate_pred, gate_gt)
+                total_gate_loss += gate_loss.item()
+                num_gate_batches += 1
+
             num_batches += 1
 
-        return {
+        metrics = {
             "val_loss": total_loss / num_batches,
             "val_trans_error": total_trans_error / num_batches,
             "val_rot_error": total_rot_error / num_batches,
         }
+        if num_gate_batches > 0:
+            metrics["val_gate_loss"] = total_gate_loss / num_gate_batches
+
+        return metrics
 
     def train_one_epoch(self, epoch: int) -> dict:
         """Run a single training epoch and validation.
@@ -405,24 +469,52 @@ def train_perception(config: dict) -> PerceptionTrainer:
             print(f"EuRoC undistortion enabled (radtan, alpha={undistort_alpha})")
 
     # Load UZH-FPV sequences (with calibration for undistortion)
+    # Empty list or None means auto-discover all sequences
     uzh_root = data_root / "uzh_fpv"
-    if uzh_root.exists() and config["data"]["uzh_fpv_sequences"]:
+    uzh_sequences = config["data"].get("uzh_fpv_sequences", None)
+    uzh_subsample = config["data"].get("uzh_fpv_subsample", 1)
+    if uzh_root.exists():
         try:
             uzh_dataset = UZHFPVDataset(
                 root=uzh_root,
-                sequences=config["data"]["uzh_fpv_sequences"],
+                sequences=uzh_sequences if uzh_sequences else None,  # None = auto-discover
                 transform=None,  # Will set after loading
                 sync_tolerance_ms=config["sync"]["tolerance_ms"],
+                subsample_rate=uzh_subsample,
                 load_calibration=undistort_enabled,
             )
             uzh_dataset.transform = make_transforms(uzh_dataset.calibration)
             datasets.append(uzh_dataset)
-            print(f"Loaded UZH-FPV: {len(uzh_dataset)} samples")
+            print(f"Loaded UZH-FPV: {len(uzh_dataset)} samples (subsample={uzh_subsample})")
             if undistort_enabled and uzh_dataset.calibration is not None:
-                model = getattr(uzh_dataset.calibration, "distortion_model", "radtan")
-                print(f"UZH-FPV undistortion enabled ({model}, alpha={undistort_alpha})")
+                dist_model = getattr(uzh_dataset.calibration, "distortion_model", "radtan")
+                print(f"UZH-FPV undistortion enabled ({dist_model}, alpha={undistort_alpha})")
         except Exception as e:
             print(f"Warning: Could not load UZH-FPV dataset: {e}")
+
+    # Load TII-Racing dataset (with gate labels)
+    tii_enabled = config["data"].get("tii_racing_enabled", False)
+    tii_root = data_root / "tii_racing"
+    if tii_enabled and tii_root.exists():
+        try:
+            tii_subsample = config["data"].get("tii_racing_subsample", 1)
+            tii_dataset = TIIRacingDataset(
+                root=tii_root,
+                sequences=None,  # Auto-discover all flights
+                transform=get_train_transforms(
+                    image_size=config["model"]["image_size"],
+                    color_jitter=config["phase1"]["augmentation"]["color_jitter"],
+                    random_crop=config["phase1"]["augmentation"]["random_crop"],
+                ),
+                subsample_rate=tii_subsample,
+                load_gate_labels=True,
+            )
+            datasets.append(tii_dataset)
+            seq_info = tii_dataset.get_sequence_info()
+            total_labeled = sum(s["n_labeled"] for s in seq_info.values())
+            print(f"Loaded TII-Racing: {len(tii_dataset)} samples, {total_labeled} with gate labels")
+        except Exception as e:
+            print(f"Warning: Could not load TII-Racing dataset: {e}")
 
     if not datasets:
         raise RuntimeError("No datasets loaded! Check data paths in config.")
@@ -462,13 +554,18 @@ def train_perception(config: dict) -> PerceptionTrainer:
         collate_fn=collate_drone_samples,
     )
 
-    # Create model
+    # Create model (with optional gate head for multi-task learning)
+    enable_gate_head = config["model"].get("enable_gate_head", False)
     model = PerceptionModel(
         arch=config["model"]["backbone"],
         pretrained=config["model"]["pretrained"],
+        enable_gate_head=enable_gate_head,
     )
+    if enable_gate_head:
+        print("Multi-task learning enabled: pose + gate centroid")
 
     # Create trainer
+    gate_loss_weight = config["phase1"].get("gate_loss_weight", 0.5)
     trainer = PerceptionTrainer(
         model=model,
         train_loader=train_loader,
@@ -481,6 +578,7 @@ def train_perception(config: dict) -> PerceptionTrainer:
         mixed_precision=config["hardware"]["mixed_precision"],
         checkpoint_dir=config["checkpoint"]["dir"],
         log_interval=config["phase1"]["log_interval"],
+        gate_loss_weight=gate_loss_weight,
     )
 
     # Resume if specified

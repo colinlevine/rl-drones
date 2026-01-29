@@ -44,7 +44,6 @@ checkpoints/
 
 # Datasets (large files)
 datasets/
-data/
 
 # Logs
 *.log

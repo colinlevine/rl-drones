@@ -4,17 +4,20 @@
 # Data paths
 data:
   root: "../datasets"  # Relative to notebooks/ directory
+
+  # EuRoC MAV sequences
   euroc_sequences:
     - "V1_01_easy"
     - "V1_02_medium"
     - "V1_03_difficult"  # high-challenge environment for Phase 1
-  uzh_fpv_sequences:
-    - "indoor_forward_3"
-    - "indoor_forward_6"
-    - "indoor_45_2"
-    - "outdoor_forward_1"
-    - "outdoor_45_1"
-    # - "outdoor_45_2"  # Not downloaded
+
+  # UZH-FPV sequences (empty list = auto-discover all)
+  uzh_fpv_sequences: []  # Auto-discover all valid sequences
+  uzh_fpv_subsample: 1   # Use every Nth frame (1=all, 2=half, etc.)
+
+  # TII-Racing dataset (with gate labels)
+  tii_racing_enabled: true
+  tii_racing_subsample: 1
 
 # Model architecture
 model:
@@ -22,6 +25,7 @@ model:
   pretrained: true
   image_size: 224
   feature_dim: 512  # 512 for resnet18, 1280 for mobilenetv3_large
+  enable_gate_head: true  # Multi-task: delta-pose + gate centroid prediction
 
 # Phase 1: Perception pretraining
 phase1:
@@ -32,6 +36,7 @@ phase1:
   scheduler: "cosine"  # Options: cosine, step
   warmup_epochs: 5
   early_stopping_patience: 7  # Stop if val_loss doesn't improve for N epochs (null=disabled)
+  gate_loss_weight: 0.5  # Weight for gate centroid loss (multi-task)
 
   # Data augmentation
   augmentation:

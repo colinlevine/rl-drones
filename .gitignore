@@ -40,7 +40,8 @@ env/
 # PyTorch
 *.pt
 *.pth
-checkpoints/
+checkpoints/*.pt
+checkpoints/rl_checkpoints/
 
 # Datasets (large files)
 datasets/

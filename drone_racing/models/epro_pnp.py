@@ -354,7 +354,7 @@ class EProPnP(nn.Module):
         corners_px = corners_2d * self.image_size
         projected = project_points(self.gate_corners_3d, R, t, K)
 
-        # Per-corner error
-        error = torch.norm(projected - corners_px, dim=-1)  # [B, 4]
+        # Per-corner error (normalized to [0, 1] scale)
+        error = torch.norm(projected - corners_px, dim=-1) / self.image_size  # [B, 4]
 
         return error

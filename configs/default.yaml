@@ -143,6 +143,7 @@ calibration:
 hardware:
   device: "cuda"
   mixed_precision: true
+  mixed_precision_dtype: "bfloat16"  # bf16 has fp32 exponent range, no overflow
   num_workers: 4
   pin_memory: true
 

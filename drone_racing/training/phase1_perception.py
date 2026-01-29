@@ -54,7 +54,7 @@ class PerceptionTrainer:
             warmup_epochs: Number of warmup epochs
             total_epochs: Total training epochs
             device: Device to train on
-            mixed_precision: Whether to use FP16 mixed precision
+            mixed_precision: Whether to use BF16 mixed precision
             checkpoint_dir: Directory for saving checkpoints
             log_interval: Log every N batches
             gate_loss_weight: Weight for gate centroid loss (multi-task learning)
@@ -93,9 +93,6 @@ class PerceptionTrainer:
             milestones=[warmup_epochs * len(train_loader)],
         )
 
-        # Mixed precision scaler
-        self.scaler = torch.amp.GradScaler("cuda") if mixed_precision else None
-
         # Training state
         self.current_epoch = 0
         self.global_step = 0
@@ -131,7 +128,7 @@ class PerceptionTrainer:
             self.optimizer.zero_grad()
 
             if self.mixed_precision:
-                with torch.amp.autocast("cuda", dtype=torch.float16):
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     outputs = self.model(images)
                     delta_pose_pred = outputs["delta_pose"]
                     pose_loss = F.smooth_l1_loss(delta_pose_pred, delta_pose_gt)
@@ -146,9 +143,8 @@ class PerceptionTrainer:
                         gate_loss = F.mse_loss(gate_pred, gate_gt)
                         loss = pose_loss + self.gate_loss_weight * gate_loss
 
-                self.scaler.scale(loss).backward()
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
+                loss.backward()
+                self.optimizer.step()
             else:
                 outputs = self.model(images)
                 delta_pose_pred = outputs["delta_pose"]
@@ -222,7 +218,7 @@ class PerceptionTrainer:
             gate_centroid_gt = batch["gate_centroid"].to(self.device)
 
             if self.mixed_precision:
-                with torch.amp.autocast("cuda", dtype=torch.float16):
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     outputs = self.model(images)
             else:
                 outputs = self.model(images)
@@ -316,9 +312,6 @@ class PerceptionTrainer:
             "patience_counter": self.patience_counter,
         }
 
-        if self.scaler is not None:
-            checkpoint["scaler_state_dict"] = self.scaler.state_dict()
-
         path = self.checkpoint_dir / filename
         torch.save(checkpoint, path)
 
@@ -341,9 +334,6 @@ class PerceptionTrainer:
         self.global_step = checkpoint["global_step"]
         self.best_val_loss = checkpoint.get("best_val_loss", float("inf"))
         self.patience_counter = checkpoint.get("patience_counter", 0)
-
-        if self.scaler is not None and "scaler_state_dict" in checkpoint:
-            self.scaler.load_state_dict(checkpoint["scaler_state_dict"])
 
         print(f"Resumed from epoch {self.current_epoch}")
 

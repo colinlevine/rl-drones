@@ -2,9 +2,67 @@
 
 ## Overview
 
-Build a modular 3-phase training pipeline for high-speed autonomous drone racing targeting <10ms inference on RTX 4070.
+Two-stage training pipeline for autonomous drone racing in DCL (Drone Champions League):
+1. **Phase 1:** Train a perception model to understand drone motion and gate positions
+2. **RL:** Train a policy to fly using the frozen perception features
 
-**Current Status:** Phase 1 implementation complete with multi-task learning (delta-pose + gate detection).
+Target: <10ms inference on RTX 4070 for real-time control.
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                     PHASE 1: PerceptionModel (Frozen)                   │
+│                     Trained on EuRoC + TII-Racing data                  │
+│                                                                         │
+│  ┌─────────────────┐                                                    │
+│  │   ResNet-18     │──┬──▶ PoseHead (512→256→256→6) ──▶ delta pose     │
+│  │   Backbone      │  │    (tx, ty, tz, rx, ry, rz)                     │
+│  │                 │  │                                                 │
+│  │  Image → 512D   │  └──▶ GateHead (512→128→2) ──▶ gate centroid      │
+│  └─────────────────┘       (cx, cy in [0,1])                            │
+└─────────────────────────────────────────────────────────────────────────┘
+                │                    │                    │
+                ▼                    ▼                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│              RL Observation: 520D per frame × 4 frames = 2080D          │
+│                                                                         │
+│    [512D backbone features | 6D pose | 2D gate] × 4 stacked frames      │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    RL Policy (Stable-Baselines3 PPO)                    │
+│                                                                         │
+│              MLP: 2080D → 256 → 256 → 4D continuous actions             │
+│                   (throttle, yaw, pitch, roll)                          │
+└─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        DCL via Virtual Gamepad                          │
+│                     (python-uinput Xbox 360 controller)                 │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Why This Architecture?
+
+| Component | Choice | Rationale |
+|-----------|--------|-----------|
+| **Backbone** | ResNet-18 | Fast (1.6ms), proven, 512D features |
+| **Phase 1 Task** | Delta-pose prediction | Teaches depth/motion without labels |
+| **Gate Head** | Centroid regression | Gives RL "where is the gate?" signal |
+| **RL Obs** | 4 stacked frames | Temporal info via concatenation |
+| **RL Policy** | MLP (not Transformer) | Fixed-size input, faster, simpler |
+| **Frame Stack** | 4 frames | Velocity/acceleration inference |
+
+**Why MLP instead of Transformer for RL?**
+- Observation is fixed 2080D vector, not variable-length sequence
+- No need for attention—all features equally important
+- MLPs are ~10x faster for fixed-size inputs
+- Transformers excel at sequences (language, video tokens), not concatenated vectors
 
 ---
 
@@ -17,24 +75,27 @@ ai-drone/
 │   └── default.yaml           # Hyperparameters, paths, model config
 ├── drone_racing/
 │   ├── models/
-│   │   ├── backbone.py        # CNN backbones + GateHead for multi-task
-│   │   ├── temporal.py        # Causal Transformer head (stub)
-│   │   ├── fusion.py          # State vector fusion layer (stub)
-│   │   └── full_model.py      # Complete racing model assembly (stub)
+│   │   └── backbone.py        # ResNet-18 + PoseHead + GateHead
 │   ├── data/
 │   │   ├── base.py            # DroneSample dataclass, collate function
 │   │   ├── euroc.py           # EuRoC MAV dataset loader
-│   │   ├── uzh_fpv.py         # UZH-FPV dataset loader (auto-discovery)
+│   │   ├── uzh_fpv.py         # UZH-FPV dataset loader
 │   │   ├── tii_racing.py      # TII-Racing dataset with gate labels
 │   │   ├── calibration.py     # Camera calibration loaders
 │   │   ├── transforms.py      # Image augmentations + undistortion
-│   │   └── sync.py            # Timestamp synchronization utilities
-│   └── training/
-│       ├── phase1_perception.py   # Multi-task pretraining (pose + gate)
-│       ├── phase2_control.py      # Behavioral cloning (stub)
-│       └── phase3_racing.py       # Goal-driven fine-tuning (stub)
+│   │   └── sync.py            # Timestamp synchronization
+│   ├── training/
+│   │   └── phase1_perception.py   # Multi-task pretraining
+│   └── rl/
+│       ├── README.md          # RL setup guide
+│       ├── env.py             # DCL Gymnasium environment
+│       ├── obs_builders.py    # Screen capture + frozen model → obs
+│       ├── actions.py         # Virtual gamepad + kill switch
+│       ├── reward_functions.py    # Gate progress + smoothness
+│       ├── terminal_conditions.py # Crash/timeout detection
+│       └── state_setters.py   # Episode reset handler
 ├── scripts/
-│   ├── train_perception.py    # Entry point for Phase 1
+│   ├── train_perception.py    # Phase 1 training entry point
 │   ├── benchmark_inference.py # Latency benchmarking
 │   ├── export_onnx.py         # ONNX/TensorRT export
 │   └── download_datasets.py   # Dataset download helper
@@ -158,18 +219,41 @@ python scripts/train_perception.py --config configs/default.yaml
 
 ---
 
-## Phase 2 & 3: Future Implementation
+## Reinforcement Learning
 
-### Phase 2: Control (Behavioral Cloning)
-- Load frozen backbone from Phase 1
-- Add temporal transformer head for sequence modeling
-- Train on expert demonstrations: `(image_seq, state) -> action`
-- Gate centroid from Phase 1 feeds into observation vector
+After Phase 1 pretraining, the RL system trains directly in DCL:
 
-### Phase 3: Racing (RL Fine-tuning)
-- Fine-tune with goal conditioning
-- Add relative gate position to state vector
-- RL loop with pre-trained gate awareness for faster convergence
+### Components
+
+| File | Purpose |
+|------|---------|
+| `drone_racing/rl/env.py` | Gymnasium environment wrapping DCL |
+| `drone_racing/rl/obs_builders.py` | Screen capture → frozen model → 2080D obs |
+| `drone_racing/rl/actions.py` | Virtual Xbox 360 gamepad via uinput |
+| `drone_racing/rl/reward_functions.py` | Gate progress + smoothness rewards |
+| `drone_racing/rl/terminal_conditions.py` | Crash/timeout detection |
+| `drone_racing/rl/state_setters.py` | Episode reset via Start button |
+
+### Training Loop
+
+```
+1. Capture DCL screen (mss)
+2. Run through frozen Phase 1 model
+3. Stack 4 frames → 2080D observation
+4. RL policy outputs 4D action (throttle, yaw, pitch, roll)
+5. Send to virtual gamepad → DCL
+6. Compute reward (gate progress, smoothness)
+7. Check terminal (crash, timeout)
+8. Repeat
+```
+
+### Safety Features
+
+- **Kill Switch:** Press `Ctrl+Shift+K` to emergency stop
+- **atexit handler:** Zeros all axes on exit
+- **2.0s reset cooldown:** Prevents learning spawn artifacts
+
+See `drone_racing/rl/README.md` for setup instructions.
 
 ---
 
@@ -206,16 +290,29 @@ hardware:
 ```toml
 [project]
 dependencies = [
+    # Core ML
     "torch>=2.1.0",
     "torchvision>=0.16.0",
     "numpy>=1.24.0",
+    "opencv-python>=4.8.0",
+
+    # RL
+    "gymnasium>=0.29.0",
+    "stable-baselines3>=2.0.0",
+
+    # Linux gamepad/capture
+    "mss>=9.0.0",              # Screen capture
+    "python-uinput>=0.11.0",   # Virtual gamepad
+    "evdev>=1.6.0",            # Input device handling
+    "pynput>=1.7.0",           # Kill switch hotkey
+
+    # Utilities
     "pandas>=2.0.0",
     "pillow>=10.0.0",
     "pyyaml>=6.0",
     "tqdm>=4.65.0",
     "scipy>=1.11.0",
     "requests>=2.31.0",
-    "opencv-python>=4.8.0",  # For undistortion
 ]
 ```
 
@@ -223,9 +320,17 @@ dependencies = [
 
 ## Verification Checklist
 
-- [x] Unit test: Load samples from each dataset, verify shapes
+### Phase 1 (Perception)
+- [x] Load samples from each dataset, verify shapes
 - [x] Latency benchmark: ResNet-18 <5ms on RTX 4070
-- [x] Undistortion: Fisheye correction for UZH-FPV
-- [x] Multi-task: Gate head predicts centroids on TII-Racing
-- [ ] Full training: 50 epochs with early stopping
-- [ ] ONNX export: Verify inference parity
+- [x] Fisheye undistortion for UZH-FPV
+- [x] Gate head predicts centroids on TII-Racing
+- [x] 50 epoch training with early stopping
+
+### RL (DCL)
+- [x] Virtual gamepad recognized by DCL
+- [x] Screen capture from DCL window
+- [x] Kill switch (Ctrl+Shift+K) working
+- [ ] Reset via Start button working
+- [ ] Full RL training loop
+- [ ] Agent navigates first gate

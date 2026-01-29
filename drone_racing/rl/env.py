@@ -1,0 +1,403 @@
+"""Gymnasium environment for DCL drone racing.
+
+Composes observation builder, action handler, reward function, terminal
+conditions, and state setter into a complete RL environment.
+
+Usage:
+    1. Launch DCL via Steam first
+    2. Create environment: env = DroneRacingEnv()
+    3. Train with SB3: model.learn(total_timesteps=1_000_000)
+
+Note:
+    This environment does NOT launch DCL automatically. The game must be
+    running before creating the environment.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+from .actions import LinuxGamepadHandler
+from .obs_builders import PerceptionObsBuilder, TOTAL_OBS_DIM
+from .rewards import RacingReward
+from .state_setters import DCLResetter
+from .terminal_conditions import EndCondition
+
+logger = logging.getLogger(__name__)
+
+
+class DroneRacingEnv(gym.Env):
+    """Gymnasium environment for DCL drone racing RL.
+
+    Observation Space:
+        Box(shape=(2080,), dtype=float32)
+        4 stacked frames × 520D per frame:
+            - 512D visual features
+            - 6D delta pose
+            - 2D gate centroid
+
+    Action Space:
+        Box(low=-1, high=1, shape=(4,), dtype=float32)
+        Continuous control:
+            [0] Throttle: -1=up, 1=down
+            [1] Yaw: -1=left, 1=right
+            [2] Pitch: -1=forward, 1=backward
+            [3] Roll: -1=left, 1=right
+
+    Lifecycle:
+        - DCL must be running via Steam before env creation
+        - On reset(), finds DCL window and focuses it
+        - On step(), captures screen, runs inference, sends actions
+        - On close(), releases virtual gamepad
+
+    Example:
+        >>> env = DroneRacingEnv()
+        >>> obs, info = env.reset()
+        >>> for _ in range(1000):
+        ...     action = env.action_space.sample()
+        ...     obs, reward, term, trunc, info = env.step(action)
+        ...     if term or trunc:
+        ...         obs, info = env.reset()
+        >>> env.close()
+    """
+
+    metadata = {"render_modes": ["human"], "render_fps": 60}
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path = "checkpoints/best_model.pt",
+        device: str = "cuda",
+        use_compile: bool = True,
+        render_mode: str | None = None,
+        # Reward parameters
+        gate_reward: float = 10.0,
+        crash_penalty: float = -100.0,
+        directional_scale: float = 1.0,
+        velocity_scale: float = 0.5,
+        # Terminal parameters
+        timeout_seconds: float = 20.0,
+        # Reset parameters
+        reset_cooldown: float = 2.0,
+    ):
+        """Initialize drone racing environment.
+
+        Args:
+            checkpoint_path: Path to Phase 1 model checkpoint.
+            device: Torch device ('cuda' or 'cpu').
+            use_compile: Whether to use torch.compile optimization.
+            render_mode: Rendering mode (only 'human' supported).
+            gate_reward: Reward for passing a gate.
+            crash_penalty: Penalty for crashing.
+            directional_scale: Scale for directional reward.
+            velocity_scale: Scale for velocity reward.
+            timeout_seconds: Time before timeout termination.
+            reset_cooldown: Cooldown time after reset.
+        """
+        super().__init__()
+
+        self.render_mode = render_mode
+
+        # Define spaces
+        self.observation_space = spaces.Box(
+            low=-np.inf,
+            high=np.inf,
+            shape=(TOTAL_OBS_DIM,),
+            dtype=np.float32,
+        )
+
+        self.action_space = spaces.Box(
+            low=-1.0,
+            high=1.0,
+            shape=(4,),
+            dtype=np.float32,
+        )
+
+        # Store parameters for lazy initialization
+        self._checkpoint_path = checkpoint_path
+        self._device = device
+        self._use_compile = use_compile
+        self._reward_params = {
+            "gate_reward": gate_reward,
+            "crash_penalty": crash_penalty,
+            "directional_scale": directional_scale,
+            "velocity_scale": velocity_scale,
+        }
+        self._timeout_seconds = timeout_seconds
+        self._reset_cooldown = reset_cooldown
+
+        # Components (lazy initialized)
+        self._obs_builder: PerceptionObsBuilder | None = None
+        self._gamepad: LinuxGamepadHandler | None = None
+        self._reward: RacingReward | None = None
+        self._terminal: EndCondition | None = None
+        self._resetter: DCLResetter | None = None
+
+        # State
+        self._initialized = False
+        self._current_obs: np.ndarray | None = None
+        self._step_count = 0
+        self._episode_count = 0
+        self._total_reward = 0.0
+
+        logger.info("DroneRacingEnv created (components not yet initialized)")
+
+    def _initialize_components(self) -> None:
+        """Initialize all components (lazy initialization).
+
+        Called on first reset() to allow DCL to be started after env creation.
+        """
+        if self._initialized:
+            return
+
+        logger.info("Initializing environment components...")
+
+        # Initialize observation builder (loads model)
+        self._obs_builder = PerceptionObsBuilder(
+            checkpoint_path=self._checkpoint_path,
+            device=self._device,
+            use_compile=self._use_compile,
+        )
+
+        # Initialize virtual gamepad
+        try:
+            self._gamepad = LinuxGamepadHandler()
+        except RuntimeError as e:
+            logger.error(f"Failed to create virtual gamepad: {e}")
+            logger.error("Training will not work without gamepad access.")
+            raise
+
+        # Initialize reward function
+        self._reward = RacingReward(**self._reward_params)
+
+        # Initialize terminal condition
+        self._terminal = EndCondition(timeout_seconds=self._timeout_seconds)
+
+        # Initialize state setter
+        self._resetter = DCLResetter(
+            gamepad=self._gamepad,
+            cooldown_seconds=self._reset_cooldown,
+        )
+
+        self._initialized = True
+        logger.info("All components initialized successfully")
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Reset environment for new episode.
+
+        Args:
+            seed: Random seed (unused, DCL is deterministic).
+            options: Additional options (unused).
+
+        Returns:
+            Tuple of (initial_observation, info_dict).
+        """
+        super().reset(seed=seed)
+
+        # Lazy initialization
+        self._initialize_components()
+
+        # Find and focus DCL window
+        if not self._obs_builder.update_capture_region():
+            logger.warning(
+                "DCL window not found. Ensure DCL is running via Steam."
+            )
+
+        self._obs_builder.focus_dcl_window()
+
+        # Trigger reset in DCL
+        if self._episode_count > 0:
+            self._resetter.trigger_reset()
+
+            # Wait for cooldown
+            while self._resetter.is_cooling_down():
+                self._gamepad.send_neutral()
+                time.sleep(0.05)
+
+        # Reset all components
+        self._obs_builder.reset()
+        self._reward.reset()
+        self._terminal.reset()
+        self._resetter.reset()
+
+        # Get initial observation
+        self._current_obs = self._obs_builder.get_observation()
+
+        # Reset counters
+        self._step_count = 0
+        self._episode_count += 1
+        self._total_reward = 0.0
+
+        info = {
+            "episode": self._episode_count,
+        }
+
+        logger.info(f"Episode {self._episode_count} started")
+        return self._current_obs.copy(), info
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        """Execute one environment step.
+
+        Args:
+            action: 4D continuous action in [-1, 1].
+
+        Returns:
+            Tuple of (observation, reward, terminated, truncated, info).
+        """
+        if not self._initialized:
+            raise RuntimeError("Environment not initialized. Call reset() first.")
+
+        # Check if in cooldown
+        if self._resetter.should_skip_step():
+            # During cooldown, return frozen state
+            self._gamepad.send_neutral()
+            return (
+                self._resetter.get_frozen_obs(TOTAL_OBS_DIM),
+                0.0,
+                False,
+                False,
+                {"cooldown": True},
+            )
+
+        # Clip action
+        action = np.clip(action, -1.0, 1.0).astype(np.float32)
+
+        # Send action to gamepad
+        self._gamepad.send_action(action)
+
+        # Small delay to let action take effect before capture
+        # This helps synchronize action -> visual feedback
+        time.sleep(0.005)
+
+        # Get new observation
+        self._current_obs = self._obs_builder.get_observation()
+
+        # Check terminal conditions
+        # First check if gate was passed (from reward component)
+        single_obs = self._current_obs[-520:]
+        gate_centroid = single_obs[[518, 519]]
+
+        # Compute reward (also tracks gate passing internally)
+        terminated, truncated, term_info = self._terminal.check(
+            self._current_obs,
+            gate_passed=False,  # Gate pass detected in reward function
+        )
+
+        # Check crash for reward computation
+        is_crashed = term_info.get("crash", False)
+
+        # Compute reward
+        reward, reward_info = self._reward.compute(
+            self._current_obs,
+            action,
+            is_crashed=is_crashed,
+        )
+
+        # Update gate pass in terminal condition if detected
+        if reward_info.get("gate", 0) > 0:
+            self._terminal.on_gate_passed()
+            # Re-check terminal conditions with gate pass
+            terminated, truncated, term_info = self._terminal.check(
+                self._current_obs,
+                gate_passed=True,
+            )
+
+        # Update counters
+        self._step_count += 1
+        self._total_reward += reward
+
+        # Build info dict
+        info = {
+            "step": self._step_count,
+            "episode_reward": self._total_reward,
+            "episode_time": self._terminal.get_episode_time(),
+            **reward_info,
+            **term_info,
+        }
+
+        if terminated or truncated:
+            info["episode_length"] = self._step_count
+            info["final_reward"] = self._total_reward
+            logger.info(
+                f"Episode {self._episode_count} ended: "
+                f"steps={self._step_count}, reward={self._total_reward:.2f}, "
+                f"reason={'crash' if term_info.get('crash') else 'timeout' if term_info.get('timeout') else 'unknown'}"
+            )
+
+            # Set frozen observation for potential post-episode queries
+            self._resetter.set_frozen_obs(self._current_obs)
+
+        return self._current_obs.copy(), reward, terminated, truncated, info
+
+    def render(self) -> np.ndarray | None:
+        """Render the environment.
+
+        For 'human' mode, DCL provides its own rendering.
+
+        Returns:
+            None (DCL handles its own display).
+        """
+        if self.render_mode == "human":
+            # DCL renders itself, nothing to do
+            pass
+        return None
+
+    def close(self) -> None:
+        """Clean up resources."""
+        logger.info("Closing DroneRacingEnv...")
+
+        if self._gamepad is not None:
+            self._gamepad.close()
+            self._gamepad = None
+
+        if self._obs_builder is not None:
+            self._obs_builder.close()
+            self._obs_builder = None
+
+        self._initialized = False
+        logger.info("Environment closed")
+
+    def get_obs_builder(self) -> PerceptionObsBuilder | None:
+        """Get observation builder for diagnostics."""
+        return self._obs_builder
+
+    def get_gamepad(self) -> LinuxGamepadHandler | None:
+        """Get gamepad handler for diagnostics."""
+        return self._gamepad
+
+
+def make_env(
+    checkpoint_path: str = "checkpoints/best_model.pt",
+    device: str = "cuda",
+    **kwargs,
+) -> DroneRacingEnv:
+    """Factory function to create DroneRacingEnv.
+
+    Convenience function for SB3 integration.
+
+    Args:
+        checkpoint_path: Path to Phase 1 model checkpoint.
+        device: Torch device.
+        **kwargs: Additional arguments passed to DroneRacingEnv.
+
+    Returns:
+        Configured DroneRacingEnv instance.
+    """
+    return DroneRacingEnv(
+        checkpoint_path=checkpoint_path,
+        device=device,
+        **kwargs,
+    )

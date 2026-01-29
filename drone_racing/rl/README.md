@@ -1,0 +1,199 @@
+# DCL Drone Racing RL
+
+Reinforcement learning framework for training autonomous drone racing agents in DCL (Drone Champions League) using RLGym 2.0.
+
+## Prerequisites
+
+- Ubuntu Linux with X11 (tested on 22.04/24.04)
+- CUDA-compatible GPU (tested with RTX 4070)
+- DCL - The Game (via Steam with Proton)
+- Python 3.10+
+
+## Linux Setup
+
+### 1. uinput Access (Virtual Gamepad)
+
+The RL system creates a virtual Xbox 360 controller to send actions to DCL. This requires access to `/dev/uinput`:
+
+```bash
+# Create uinput group and add user
+sudo groupadd -f uinput
+sudo usermod -aG uinput $USER
+
+# Create udev rule for permissions
+echo 'KERNEL=="uinput", GROUP="uinput", MODE="0660"' | sudo tee /etc/udev/rules.d/99-uinput.rules
+
+# Reload rules
+sudo udevadm control --reload-rules
+
+# IMPORTANT: Log out and back in for group changes to take effect
+```
+
+Verify access:
+```bash
+ls -la /dev/uinput
+# Should show: crw-rw---- 1 root uinput ...
+```
+
+### 2. Window Detection Tools
+
+Install tools for detecting and focusing the DCL window:
+
+```bash
+sudo apt install wmctrl xdotool
+```
+
+### 3. Python Dependencies
+
+```bash
+# From project root
+pip install -e .
+
+# Or install specific RL dependencies
+pip install gymnasium stable-baselines3 mss python-uinput evdev pynput
+```
+
+## DCL Configuration
+
+### Freestyle Mode Setup
+
+1. Launch DCL via Steam (enable Proton compatibility if needed)
+2. Navigate to: **Free Flight** > **Freestyle**
+3. Select any track (recommend starting with simple tracks)
+4. Configure camera: **FPV** mode recommended
+
+### Controller Binding
+
+**Critical:** Bind the reset function to the Start button:
+
+1. Go to: **Settings** > **Controls** > **Controller**
+2. Find "Reset to Start" or "Restart"
+3. Bind it to the **Start** button (or equivalent menu button)
+
+This allows the RL system to automatically reset episodes via the virtual gamepad.
+
+### Recommended Graphics Settings
+
+For consistent frame capture:
+- Resolution: 1920x1080 (windowed or borderless)
+- V-Sync: Off (for faster frame rates)
+- Graphics Quality: Medium (balance performance/visuals)
+
+## Running Training
+
+### Quick Start
+
+```bash
+# Ensure DCL is running in Freestyle mode first!
+python -m drone_racing.rl.train
+```
+
+### Training with Custom Config
+
+```bash
+python -m drone_racing.rl.train --config path/to/config.yaml
+```
+
+### Verify Gamepad Connection
+
+Test that the virtual gamepad is recognized:
+```bash
+# List input devices
+ls /dev/input/js*
+
+# Monitor gamepad events (in another terminal)
+jstest /dev/input/js0
+```
+
+## Kill Switch
+
+**Emergency Stop: Press `Ctrl+Shift+K`**
+
+This immediately:
+- Zeroes all control axes (stops drone movement)
+- Releases all virtual buttons
+- Exits the training script
+
+Use this if the drone behaves unexpectedly or you need to regain manual control.
+
+## Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    Training Loop (SB3)                       │
+└─────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────┐
+│                      DCLEnv (Gymnasium)                      │
+│  ┌─────────────┐  ┌──────────────┐  ┌─────────────────────┐ │
+│  │ ObsBuilder  │  │ RewardCalc   │  │ TerminalConditions  │ │
+│  │ (screen+    │  │ (gate prog,  │  │ (crash, timeout)    │ │
+│  │  pose hist) │  │  smoothness) │  │                     │ │
+│  └─────────────┘  └──────────────┘  └─────────────────────┘ │
+└─────────────────────────────────────────────────────────────┘
+        │                                       │
+        ▼                                       ▼
+┌───────────────────┐               ┌───────────────────────┐
+│  Screen Capture   │               │  LinuxGamepadHandler  │
+│  (mss)            │               │  (python-uinput)      │
+└───────────────────┘               └───────────────────────┘
+        │                                       │
+        ▼                                       ▼
+┌─────────────────────────────────────────────────────────────┐
+│                    DCL (via Steam/Proton)                    │
+└─────────────────────────────────────────────────────────────┘
+```
+
+## Troubleshooting
+
+### "Cannot access /dev/uinput"
+
+1. Verify uinput module is loaded: `lsmod | grep uinput`
+2. Load if missing: `sudo modprobe uinput`
+3. Verify group membership: `groups` should show `uinput`
+4. Check udev rule exists: `cat /etc/udev/rules.d/99-uinput.rules`
+5. **Did you log out and back in after adding to group?**
+
+### DCL Doesn't Detect Gamepad
+
+1. Check device exists: `ls /dev/input/js*`
+2. Verify with jstest: `jstest /dev/input/js0`
+3. In DCL, go to Settings > Controls and check for "AI-Drone Virtual Xbox 360"
+4. Try restarting DCL after the virtual gamepad is created
+
+### Screen Capture Shows Black/Wrong Window
+
+1. Ensure DCL window is visible and not minimized
+2. Check window title matches expected pattern: `wmctrl -l`
+3. For multi-monitor setups, verify correct monitor index in config
+
+### Reset Not Working
+
+1. Verify Start button is bound to "Reset to Start" in DCL settings
+2. Test manually: `jstest /dev/input/js0` and press virtual Start
+3. Check logs for "Reset button pressed" messages
+
+### High CPU/GPU Usage
+
+1. Reduce screen capture resolution in config
+2. Lower DCL graphics settings
+3. Increase step delay if not time-critical
+
+### Training Diverges / Agent Spins in Circles
+
+1. Check reward function weights
+2. Verify observation normalization
+3. Ensure pose history is being populated correctly
+4. Try reducing learning rate
+
+## Files
+
+| File | Description |
+|------|-------------|
+| `env.py` | Main Gymnasium environment |
+| `obs_builders.py` | Observation construction (screen + pose) |
+| `reward_functions.py` | Reward calculation |
+| `terminal_conditions.py` | Episode termination logic |
+| `actions.py` | Virtual gamepad handler |
+| `state_setters.py` | Episode reset mechanism |

@@ -15,6 +15,13 @@ dependencies = [
     "scipy>=1.11.0",
     "requests>=2.31.0",
     "opencv-python>=4.8.0",
+    # RLGym 2.0 / Reinforcement Learning
+    "gymnasium>=0.29.0",
+    "stable-baselines3>=2.0.0",
+    "mss>=9.0.0",
+    "python-uinput>=0.11.0",
+    "evdev>=1.6.0",
+    "pynput>=1.7.0",  # Global keyboard listener for kill switch
 ]
 
 [project.optional-dependencies]

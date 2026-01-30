@@ -305,7 +305,39 @@ Use this if the drone behaves unexpectedly or you need to regain manual control.
 
 | Script | Description |
 |--------|-------------|
-| `scripts/train_rl.py` | PPO training with time tracking and curriculum |
+| `scripts/eval_bc.py` | Evaluate BC policy in DCL |
+| `scripts/train_rl.py` | PPO training with BC warm-start and curriculum |
 | `scripts/eval_rl.py` | Deterministic evaluation with torch.compile + BF16 |
+
+## Architecture
+
+Both BC and RL use mHC (Manifold-constrained Hyper-Connection) policy:
+- 150D input → mHC (4 streams × 3 layers × 256D) → 4D action
+- Sinkhorn-Knopp for doubly stochastic stream mixing
+- torch.compile required for inference (<0.15ms)
+
+Key classes:
+- `BCPolicy`: mHC policy wrapper for behavioral cloning
+- `mHCActorCriticPolicy`: SB3-compatible mHC policy for PPO training
+- `mHCPolicyNetwork`: Core mHC network (shared by both)
+
+## Behavioral Cloning
+
+Train an mHC policy to imitate human pilots before RL training:
+
+```bash
+# 1. Train BC policy on TII piloted flights
+jupyter notebook notebooks/04_behavioral_cloning.ipynb
+
+# 2. Evaluate BC policy in DCL (optional)
+python scripts/eval_bc.py
+
+# 3. Train RL with mHC + BC warm-start (automatically loads BC weights)
+python scripts/train_rl.py
+```
+
+The BC policy provides a better initialization than random weights, leading to faster RL convergence.
+
+BC → RL weight mapping: `mhc.*` → `policy_net.*`
 
 For deployment (ONNX export, TensorRT, real drone), see the main README.

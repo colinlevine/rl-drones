@@ -4,11 +4,16 @@
 Trains a PPO agent to fly through gates in DCL (Drone Champions League)
 using the frozen Phase 1 perception model for observations.
 
+The PPO actor is initialized from a behavioral cloning (BC) policy trained
+on human pilot demonstrations. This provides a better starting point than
+random weights.
+
 Prerequisites:
-    1. Phase 1 training complete: checkpoints/best_model.pt exists
-    2. DCL running via Steam/Proton
-    3. User in 'uinput' group for virtual gamepad
-    4. wmctrl and xdotool installed
+    1. Phase 1 training complete: checkpoints/best_model_v2.pt exists
+    2. BC training complete: checkpoints/bc_policy.pt exists
+    3. DCL running via Steam/Proton
+    4. User in 'uinput' group for virtual gamepad
+    5. wmctrl and xdotool installed
 
 Usage:
     python scripts/train_rl.py
@@ -29,6 +34,95 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from stable_baselines3.common.callbacks import BaseCallback
+
+# =============================================================================
+# BC Warm-Start Configuration
+# =============================================================================
+BC_CHECKPOINT = "checkpoints/bc_policy.pt"
+# =============================================================================
+
+
+def load_bc_weights_into_ppo(model, bc_checkpoint: str, logger) -> bool:
+    """Load BC policy weights into PPO actor.
+
+    Maps BC mHC policy weights to the corresponding layers in mHCActorCriticPolicy.
+
+    BC mHCPolicyNetwork state_dict keys:
+        mhc.input_proj.0.weight/bias
+        mhc.input_proj.1.weight/bias
+        mhc.mhc_layers.0.* (layer 1)
+        mhc.mhc_layers.1.* (layer 2)
+        mhc.mhc_layers.2.* (layer 3)
+        mhc.action_head.0.weight/bias
+        mhc.action_head.2.weight/bias
+
+    SB3 mHCActorCriticPolicy state_dict keys:
+        policy_net.input_proj.0.weight/bias
+        policy_net.input_proj.1.weight/bias
+        policy_net.mhc_layers.0.* (layer 1)
+        policy_net.mhc_layers.1.* (layer 2)
+        policy_net.mhc_layers.2.* (layer 3)
+        policy_net.action_head.0.weight/bias
+        policy_net.action_head.2.weight/bias
+
+    Mapping: mhc.X -> policy_net.X
+
+    Args:
+        model: SB3 PPO model with mHCActorCriticPolicy
+        bc_checkpoint: Path to BC policy checkpoint
+        logger: Logger instance
+
+    Returns:
+        True if weights were loaded, False otherwise
+    """
+    import torch
+
+    bc_path = Path(bc_checkpoint)
+    if not bc_path.exists():
+        logger.warning(f"BC checkpoint not found: {bc_checkpoint}")
+        logger.warning("Training from random initialization")
+        return False
+
+    try:
+        checkpoint = torch.load(bc_checkpoint, map_location=model.device)
+
+        if "model_state_dict" in checkpoint:
+            bc_state = checkpoint["model_state_dict"]
+        else:
+            bc_state = checkpoint
+
+        actor_state = model.policy.state_dict()
+
+        # Map BC mhc.* keys to SB3 policy_net.* keys
+        loaded_count = 0
+        total_mapped = 0
+
+        for bc_key, bc_tensor in bc_state.items():
+            # BC keys start with "mhc.", SB3 keys start with "policy_net."
+            if bc_key.startswith("mhc."):
+                sb3_key = "policy_net." + bc_key[4:]  # Remove "mhc." prefix
+                total_mapped += 1
+
+                if sb3_key in actor_state:
+                    if bc_tensor.shape == actor_state[sb3_key].shape:
+                        actor_state[sb3_key] = bc_tensor
+                        loaded_count += 1
+                    else:
+                        logger.warning(
+                            f"Shape mismatch for {bc_key}: "
+                            f"BC={bc_tensor.shape}, SB3={actor_state[sb3_key].shape}"
+                        )
+                else:
+                    logger.debug(f"BC key {bc_key} -> {sb3_key} not found in SB3 policy")
+
+        model.policy.load_state_dict(actor_state)
+        logger.info(f"Loaded {loaded_count}/{total_mapped} BC mHC weights into PPO actor")
+        return loaded_count > 0
+
+    except Exception as e:
+        logger.warning(f"Failed to load BC weights: {e}")
+        logger.warning("Training from random initialization")
+        return False
 
 
 class TimeTrackingCallback(BaseCallback):
@@ -410,6 +504,7 @@ def main() -> int:
         return 1
 
     from drone_racing.rl.env import DroneRacingEnv
+    from drone_racing.rl import mHCActorCriticPolicy
 
     # Create environment
     logger.info("Creating environment...")
@@ -442,8 +537,13 @@ def main() -> int:
         logger.info(f"  Entropy coef: {args.ent_coef}")
 
         model = PPO(
-            "MlpPolicy",
+            mHCActorCriticPolicy,
             env,
+            policy_kwargs=dict(
+                hidden_dim=256,
+                num_streams=4,
+                num_layers=3,
+            ),
             learning_rate=args.learning_rate,
             n_steps=args.n_steps,
             batch_size=args.batch_size,
@@ -456,6 +556,9 @@ def main() -> int:
             device=args.device,
             tensorboard_log="logs/rl_tensorboard",
         )
+
+        # Load BC weights for warm-start
+        load_bc_weights_into_ppo(model, BC_CHECKPOINT, logger)
 
     # Setup callbacks
     checkpoint_callback = CheckpointCallback(

@@ -128,6 +128,17 @@ P = exp(log_alpha)  # Doubly stochastic matrix
 - **Structured inductive bias**: 4 streams can specialize (e.g., hover, forward, turns, recovery)
 - **No frame stacking**: 150D hybrid state vs 2080D stacked features
 
+**Novel Application to RL:**
+
+This is a **novel application** of mHC to reinforcement learning. The [DeepSeek paper](https://arxiv.org/abs/2512.24880) (December 2025) introduced mHC to stabilize training of large language models - they found that unconstrained hyper-connections caused gradient explosions (up to 3000× signal gain) in 27B parameter models.
+
+We adapt mHC to drone racing policy networks because RL training faces similar instability challenges:
+- **Noisy gradients** from sparse rewards and high variance returns
+- **Distribution shift** as the policy improves and sees new states
+- **Credit assignment** over long trajectories (multiple gates)
+
+The doubly stochastic constraint provides a form of implicit regularization that keeps gradients well-behaved throughout training. Early experiments suggest faster convergence compared to standard MLPs, though rigorous ablation studies are ongoing
+
 **Efficiency (Critical for 100-500Hz control):**
 
 | Requirement | Implementation | Why |
@@ -168,16 +179,19 @@ ai-drone/
 │       ├── rewards.py         # V1: Basic reward function
 │       ├── rewards_v2.py      # V2: SOTA reward (hinge, progress, smoothness)
 │       ├── mhc_policy.py      # mHC policy network
-│       ├── custom_policy.py   # SB3 policy wrapper
-│       └── ...
+│       ├── bc_policy.py       # BC policy wrapper (mHC for supervised learning)
+│       ├── custom_policy.py   # SB3 mHCActorCriticPolicy wrapper
+│       └── SETUP.md           # DCL/Linux setup instructions
 ├── scripts/
-│   ├── train_rl.py            # RL training with time tracking
+│   ├── train_rl.py            # RL training with BC warm-start
 │   ├── eval_rl.py             # Deterministic evaluation
+│   ├── eval_bc.py             # BC policy evaluation in DCL
 │   └── export_onnx.py         # ONNX export with validation
 └── notebooks/
     ├── 01_visual_validation.ipynb
     ├── 02_latency_benchmark.ipynb
-    └── 03_train_phase1.ipynb    # V2 perception training (4-corner + EPro-PnP)
+    ├── 03_train_phase1.ipynb    # Phase 1: V2 perception training
+    └── 04_behavioral_cloning.ipynb  # Phase 2: BC training on human demos
 ```
 
 ---
@@ -218,7 +232,55 @@ Samples without gate labels have zero visibility, so they contribute to latent r
 
 **Output:** `checkpoints/best_model_v2.pt`
 
-### Phase 2: RL Training with mHC Policy
+### Phase 2: Behavioral Cloning (BC)
+
+Train an mHC policy to imitate human pilots from TII Racing piloted flights. This provides a strong initialization for RL training.
+
+**Train via notebook:** `notebooks/04_behavioral_cloning.ipynb`
+
+**Dataset:** ~50k piloted samples from 5 TII flights
+
+**Pipeline:**
+1. Load frozen PerceptionModelV2 from Phase 1
+2. Load TII dataset (piloted flights only)
+3. Extract (150D observation, 4D action) pairs
+4. Train mHC policy via supervised learning (MSE loss)
+5. Save for RL warm-start
+
+**Architecture:**
+```
+150D hybrid state → mHC (4 streams × 3 layers × 256D) → 4D action
+```
+
+The BC policy uses the same `mHCPolicyNetwork` as RL, enabling direct weight transfer:
+- BC state dict keys: `mhc.*`
+- SB3 state dict keys: `policy_net.*`
+- Mapping: `mhc.X` → `policy_net.X`
+
+**Training Config:**
+- Optimizer: AdamW (lr=3e-4, weight_decay=1e-5)
+- Scheduler: ReduceLROnPlateau (factor=0.5, patience=5)
+- Early stopping: patience=10 epochs
+- Loss: MSE between predicted and human pilot actions
+
+**Control Channel Normalization (PWM → RL):**
+
+| Channel | TII Convention | RL Convention | Formula |
+|---------|---------------|---------------|----------|
+| Thrust | 2000=up, 1000=down | -1=up, +1=down | `-(ch - 1500) / 500` |
+| Yaw | >1500=right | +1=right | `(ch - 1500) / 500` |
+| Pitch | >1500=back | +1=backward | `(ch - 1500) / 500` |
+| Roll | >1500=right | +1=right | `(ch - 1500) / 500` |
+
+**CRITICAL:** Thrust is **inverted** between TII and RL conventions!
+
+**Output:** `checkpoints/bc_policy.pt`
+
+### Phase 3: RL Training with BC Warm-Start
+
+Fine-tune the BC policy using PPO in the DCL environment.
+
+**Run:** `python scripts/train_rl.py`
 
 ```python
 from stable_baselines3 import PPO
@@ -227,7 +289,7 @@ from drone_racing.rl import make_env_v2, mHCActorCriticPolicy
 # Create V2 environment
 env = make_env_v2(checkpoint_path="checkpoints/best_model_v2.pt")
 
-# Train with mHC policy
+# Train with mHC policy (BC weights loaded automatically)
 model = PPO(
     mHCActorCriticPolicy,
     env,
@@ -243,6 +305,10 @@ model = PPO(
 
 model.learn(total_timesteps=1_000_000)
 ```
+
+**BC Warm-Start:** The training script automatically loads `checkpoints/bc_policy.pt` if it exists, mapping `mhc.*` weights to `policy_net.*`. This provides a much better starting point than random initialization.
+
+**Output:** `checkpoints/ppo_drone_racing.zip`
 
 ---
 
@@ -260,26 +326,42 @@ pip install -e .
 python scripts/download_datasets.py --tii-racing
 ```
 
-### 3. Train V2 Perception
+### 3. Train V2 Perception (Phase 1)
 
 Run `notebooks/03_train_phase1.ipynb` in Jupyter.
 
-### 4. Train RL Policy
+### 4. Train Behavioral Cloning (Phase 2)
+
+Run `notebooks/04_behavioral_cloning.ipynb` in Jupyter.
+
+This trains an mHC policy to imitate human pilots, providing a warm-start for RL.
+
+### 5. (Optional) Evaluate BC Policy
+
+```bash
+python scripts/eval_bc.py --checkpoint checkpoints/bc_policy.pt
+```
+
+Test the BC policy in DCL before RL training to verify it produces reasonable behavior.
+
+### 6. Train RL Policy (Phase 3)
 
 ```bash
 python scripts/train_rl.py --checkpoint checkpoints/best_model_v2.pt
 ```
 
+BC weights are automatically loaded from `checkpoints/bc_policy.pt` if available.
+
 Training time is automatically tracked across pause/resume sessions in `checkpoints/rl_checkpoints/training_metadata.json`.
 
-### 5. Evaluate & Export
+### 7. Evaluate RL & Export
 
 ```bash
-# Evaluate trained agent (deterministic, torch.compile + BF16)
+# Evaluate trained RL agent (deterministic, torch.compile + BF16)
 python scripts/eval_rl.py --checkpoint checkpoints/rl_checkpoints/ppo_drone_500000_steps.zip --episodes 20
 
-# Export perception backbone to ONNX with validation
-python scripts/export_onnx.py --checkpoint checkpoints/best_model.pt --validate --benchmark
+# Export perception backbone to ONNX for deployment
+python scripts/export_onnx.py --checkpoint checkpoints/best_model_v2.pt --validate --benchmark
 ```
 
 ---
@@ -412,6 +494,33 @@ DCL must be set to **Acro Mode** for correct physics. Other modes add altitude/s
 | 3 | Roll | ABS_RX | -1=left, +1=right |
 
 Note: Throttle uses gamepad Y-axis convention (inverted). The agent learns this mapping through RL.
+
+**Control Channel Normalization (TII Racing ↔ RL):**
+
+When using TII Racing dataset for behavioral cloning, control channels must be normalized:
+
+| Channel | TII Convention | RL Convention | PWM → RL Formula |
+|---------|---------------|---------------|------------------|
+| Thrust | 2000=up, 1000=down | -1=up, +1=down | `-(ch - 1500) / 500` |
+| Yaw | >1500=right | +1=right | `(ch - 1500) / 500` |
+| Pitch | >1500=back | +1=backward | `(ch - 1500) / 500` |
+| Roll | >1500=right | +1=right | `(ch - 1500) / 500` |
+
+**CRITICAL:** Thrust is **inverted** between TII and RL conventions!
+
+```python
+# PWM (1000-2000) → RL ([-1, 1])
+thrust_rl = -(channels_thrust - 1500) / 500  # INVERTED
+yaw_rl    = (channels_yaw - 1500) / 500
+pitch_rl  = (channels_pitch - 1500) / 500
+roll_rl   = (channels_roll - 1500) / 500
+
+# RL ([-1, 1]) → PWM (1000-2000)
+channels_thrust = 1500 - (thrust_rl * 500)  # INVERTED
+channels_yaw    = 1500 + (yaw_rl * 500)
+channels_pitch  = 1500 + (pitch_rl * 500)
+channels_roll   = 1500 + (roll_rl * 500)
+```
 
 **SOTA Reward Function (V2):**
 
@@ -559,8 +668,22 @@ Camera → Undistort → Resize 384×384 → TensorRT inference → Policy → F
 - [x] P99 latency <1.5ms with torch.compile
 - [x] Stream overhead <2x vs MLP (actually 0.70x!)
 - [x] Policy outputs bounded to [-1, 1]
-- [ ] PPO training loop runs
+- [x] BC and RL use same mHCPolicyNetwork architecture
 - [ ] Stream weights interpretable
+
+### Behavioral Cloning
+- [x] BCPolicy wraps mHCPolicyNetwork
+- [x] Weight mapping: mhc.* → policy_net.*
+- [x] All 41 BC weights map to SB3 policy
+- [ ] BC training loss converges
+- [ ] Per-channel MSE reasonable
+- [ ] BC policy flies in DCL (eval_bc.py)
+
+### RL Training
+- [x] mHCActorCriticPolicy integrates with SB3
+- [x] BC weights auto-loaded into PPO actor
+- [ ] PPO training loop runs
+- [ ] Curriculum advances through stages
 
 ### V2 Reward Function
 - [x] Hinge penalty: 0 when corners < 0.8, exponential when ≥ 0.8

@@ -30,6 +30,7 @@ from .mhc_policy import (
     create_mhc_policy,
     create_mhc_value,
 )
+from .bc_policy import BCPolicy, load_bc_policy
 
 # SB3 policy wrapper (lazy import to avoid requiring SB3 for basic usage)
 def __getattr__(name):
@@ -57,6 +58,9 @@ __all__ = [
     "create_mhc_policy",  # Factory for compiled policy
     "create_mhc_value",   # Factory for compiled value network
     "mHCActorCriticPolicy",
+    # BC Policy
+    "BCPolicy",
+    "load_bc_policy",
     # Components
     "LinuxGamepadHandler",
     "RacingReward",

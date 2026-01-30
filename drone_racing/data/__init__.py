@@ -10,6 +10,7 @@ from .calibration import (
 from .euroc import EuRoCDataset
 from .uzh_fpv import UZHFPVDataset
 from .tii_racing import TIIRacingDataset
+from .tii_bc_dataset import TIIBehavioralCloningDataset, get_bc_transforms, denormalize_controls
 from .transforms import get_train_transforms, get_val_transforms, UndistortTransform
 from .sync import (
     interpolate_poses,
@@ -28,6 +29,9 @@ __all__ = [
     "EuRoCDataset",
     "UZHFPVDataset",
     "TIIRacingDataset",
+    "TIIBehavioralCloningDataset",
+    "get_bc_transforms",
+    "denormalize_controls",
     "get_train_transforms",
     "get_val_transforms",
     "UndistortTransform",

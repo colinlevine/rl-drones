@@ -162,6 +162,7 @@ def main() -> int:
     episode_rewards = []
     episode_lengths = []
     episode_gates = []
+    episode_mean_velocities = []
 
     try:
         for episode in range(1, args.episodes + 1):
@@ -170,6 +171,7 @@ def main() -> int:
             episode_reward = 0.0
             episode_length = 0
             gates_passed = 0
+            episode_velocities = []
 
             while not done:
                 # Get action from BC policy
@@ -189,12 +191,17 @@ def main() -> int:
                 episode_reward += reward
                 episode_length += 1
 
+                # Track velocity magnitude (obs[16:19] = vx, vy, vz)
+                velocity_mag = np.linalg.norm(obs[16:19])
+                episode_velocities.append(velocity_mag)
+
                 if info.get("gate_passed", False):
                     gates_passed += 1
 
             episode_rewards.append(episode_reward)
             episode_lengths.append(episode_length)
             episode_gates.append(gates_passed)
+            episode_mean_velocities.append(np.mean(episode_velocities) if episode_velocities else 0.0)
 
             logger.info(
                 f"Episode {episode:3d} | "
@@ -225,6 +232,9 @@ def main() -> int:
         logger.info(
             f"Gates passed: {np.mean(episode_gates):.2f} +/- {np.std(episode_gates):.2f} "
             f"(total: {sum(episode_gates)})"
+        )
+        logger.info(
+            f"Mean velocity: {np.mean(episode_mean_velocities):.2f} +/- {np.std(episode_mean_velocities):.2f} m/s"
         )
         logger.info(
             f"Success rate: {100 * sum(1 for g in episode_gates if g > 0) / len(episode_gates):.1f}%"

@@ -86,7 +86,7 @@ class DroneRacingEnv(gym.Env):
         # Terminal parameters
         timeout_seconds: float = 20.0,
         # Reset parameters
-        reset_cooldown: float = 2.0,
+        reset_cooldown: float = 0.0,
         # V2 architecture mode
         use_v2: bool = False,
         # V2 Reward parameters (SOTA reward function)
@@ -253,13 +253,17 @@ class DroneRacingEnv(gym.Env):
 
         self._obs_builder.focus_dcl_window()
 
+        # Send min throttle before episode starts to prevent drift
+        self._gamepad.send_action(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+
         # Trigger reset in DCL
         if self._episode_count > 0:
             self._resetter.trigger_reset()
 
             # Wait for cooldown
             while self._resetter.is_cooling_down():
-                self._gamepad.send_neutral()
+                # Keep sending min throttle during cooldown
+                self._gamepad.send_action(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
                 time.sleep(0.05)
 
         # Reset all components
@@ -314,6 +318,15 @@ class DroneRacingEnv(gym.Env):
         # Clip action
         action = np.clip(action, -1.0, 1.0).astype(np.float32)
 
+        # Check for dark screen (loading/respawn) and episode reset
+        reset_detected = False
+        is_dark = False
+        if self._use_v2:
+            reset_detected, is_dark = self._obs_builder.check_episode_reset(threshold=30.0)
+            if is_dark:
+                # Override action with min throttle to prevent drift during loading
+                action = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
         # Send action to gamepad
         self._gamepad.send_action(action)
 
@@ -335,14 +348,22 @@ class DroneRacingEnv(gym.Env):
             single_obs = self._current_obs[-520:]
             gate_centroid = single_obs[[518, 519]]
 
-        # Compute reward (also tracks gate passing internally)
+        # Check for crash/respawn via dark-to-light transition
+        is_crashed = False
+        if self._use_v2 and reset_detected:
+            is_crashed = True
+            logger.info("Episode reset detected: dark-to-light transition")
+
+        # Check terminal conditions (timeout)
         terminated, truncated, term_info = self._terminal.check(
             self._current_obs,
-            gate_passed=False,  # Gate pass detected in reward function
+            gate_passed=False,
         )
 
-        # Check crash for reward computation
-        is_crashed = term_info.get("crash", False)
+        # Override with reset detection for V2
+        if self._use_v2 and reset_detected:
+            terminated = True
+            term_info["crash"] = True
 
         # Compute reward
         if self._use_v2:

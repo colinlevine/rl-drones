@@ -83,6 +83,59 @@ def _focus_window(window_id: str) -> bool:
         return False
 
 
+def _capture_x11_window(window_id: int) -> np.ndarray | None:
+    """Capture window contents using X11 (works even when obscured).
+
+    Args:
+        window_id: X11 window ID (integer)
+
+    Returns:
+        RGB frame as numpy array (without window decorations), or None on failure
+    """
+    try:
+        from Xlib import X, display
+        from Xlib.error import BadDrawable, BadMatch
+    except ImportError:
+        logger.warning("python-xlib not installed: pip install python-xlib")
+        return None
+
+    d = None
+    try:
+        d = display.Display()
+        window = d.create_resource_object("window", window_id)
+        geom = window.get_geometry()
+
+        # Get frame extents (window decoration sizes)
+        frame_extents_atom = d.intern_atom("_NET_FRAME_EXTENTS")
+        extents = window.get_full_property(frame_extents_atom, X.AnyPropertyType)
+        left = right = top = bottom = 0
+        if extents and extents.value:
+            left, right, top, bottom = extents.value[:4]
+
+        raw = window.get_image(0, 0, geom.width, geom.height, X.ZPixmap, 0xFFFFFFFF)
+        image = np.frombuffer(raw.data, dtype=np.uint8).reshape(
+            geom.height, geom.width, 4
+        )
+        # BGRA -> RGB
+        frame = image[:, :, :3][:, :, ::-1].copy()
+
+        # Crop window decorations
+        if top > 0 or bottom > 0 or left > 0 or right > 0:
+            h, w = frame.shape[:2]
+            frame = frame[top : h - bottom if bottom else h, left : w - right if right else w]
+
+        return frame
+    except (BadDrawable, BadMatch) as e:
+        logger.warning(f"X11 capture failed: {e}")
+        return None
+    except Exception as e:
+        logger.warning(f"X11 capture error: {e}")
+        return None
+    finally:
+        if d is not None:
+            d.close()
+
+
 class PerceptionObsBuilderV2:
     """V2 Observation builder with 150D hybrid state.
 
@@ -99,7 +152,6 @@ class PerceptionObsBuilderV2:
     Attributes:
         model: Frozen PerceptionModelV2
         pose_history: Deque of recent poses for velocity estimation
-        capture_region: Screen capture bounds
     """
 
     def __init__(
@@ -140,6 +192,12 @@ class PerceptionObsBuilderV2:
 
         # Cache last corners for reward function (V2 SOTA reward needs corner positions)
         self._last_corners: np.ndarray | None = None  # [4, 2] in [-1, 1]
+
+        # Cache last frame for dark screen detection (crash/respawn)
+        self._last_frame: np.ndarray | None = None
+
+        # Track dark state for dark-to-light transition detection
+        self._was_dark: bool = False
 
         # Precompute normalization tensors (ImageNet stats)
         self._mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(
@@ -204,30 +262,20 @@ class PerceptionObsBuilderV2:
         return model
 
     def _init_capture(self) -> None:
-        """Initialize screen capture."""
-        try:
-            import mss
-        except ImportError as e:
-            raise ImportError("mss required: pip install mss") from e
-
-        self._sct = mss.mss()
-        self.capture_region: dict | None = None
+        """Initialize X11 window capture."""
+        self._window_id: int | None = None
         self.update_capture_region()
 
     def update_capture_region(self) -> bool:
-        """Update capture region to DCL window."""
+        """Find DCL window and store its X11 window ID."""
         window = _find_dcl_window()
         if window is None:
             logger.warning("DCL window not found")
             return False
 
-        self.capture_region = {
-            "left": window["x"],
-            "top": window["y"],
-            "width": window["width"],
-            "height": window["height"],
-        }
-        logger.info(f"Capture region: {window['width']}x{window['height']}")
+        # Store window ID for X11 capture (convert hex string to int)
+        self._window_id = int(window["id"], 16)
+        logger.info(f"X11 window capture: {window['width']}x{window['height']}")
         return True
 
     def focus_dcl_window(self) -> bool:
@@ -238,18 +286,12 @@ class PerceptionObsBuilderV2:
         return _focus_window(window["id"])
 
     def capture_frame(self) -> NDArray[np.uint8] | None:
-        """Capture current frame from DCL."""
-        if self.capture_region is None:
+        """Capture current frame from DCL using X11 (works when obscured)."""
+        if self._window_id is None:
             if not self.update_capture_region():
                 return None
 
-        try:
-            screenshot = self._sct.grab(self.capture_region)
-            frame = np.array(screenshot)[:, :, :3][:, :, ::-1].copy()
-            return frame
-        except Exception as e:
-            logger.warning(f"Capture failed: {e}")
-            return None
+        return _capture_x11_window(self._window_id)
 
     def _preprocess_frame(self, frame: NDArray[np.uint8]) -> torch.Tensor:
         """Preprocess frame for V2 model.
@@ -316,12 +358,12 @@ class PerceptionObsBuilderV2:
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
             outputs = self.model(tensor)
 
-        # Extract and sanitize outputs
-        pose = outputs["pose"].squeeze(0).cpu().numpy()
-        covariance = outputs["covariance"].squeeze(0).cpu().numpy()
-        corner_conf = outputs["corner_conf"].squeeze(0).cpu().numpy()
-        latent = outputs["latent"].squeeze(0).cpu().numpy()
-        corners = outputs["corners"].squeeze(0).cpu().numpy()
+        # Extract and sanitize outputs (convert bfloat16 -> float32 for numpy)
+        pose = outputs["pose"].squeeze(0).float().cpu().numpy()
+        covariance = outputs["covariance"].squeeze(0).float().cpu().numpy()
+        corner_conf = outputs["corner_conf"].squeeze(0).float().cpu().numpy()
+        latent = outputs["latent"].squeeze(0).float().cpu().numpy()
+        corners = outputs["corners"].squeeze(0).float().cpu().numpy()
 
         # === SANITIZATION ===
         # Clamp pose to reasonable range (prevents NaN/Inf propagation)
@@ -378,6 +420,7 @@ class PerceptionObsBuilderV2:
             timestamp = time.time()
 
         frame = self.capture_frame()
+        self._last_frame = frame
 
         if frame is not None:
             return self._extract_hybrid_state(frame, timestamp)
@@ -394,11 +437,39 @@ class PerceptionObsBuilderV2:
         """
         return self._last_corners
 
+    def check_episode_reset(self, threshold: float = 15.0) -> tuple[bool, bool]:
+        """Detect episode reset by dark-to-light transition.
+
+        Args:
+            threshold: Mean pixel value below which entire screen is considered dark.
+
+        Returns:
+            (reset_detected, is_currently_dark)
+            - reset_detected: True once when screen transitions dark -> light
+            - is_currently_dark: True if screen is dark (for throttle control)
+        """
+        if self._last_frame is None:
+            return False, False
+
+        # Check entire screen mean brightness
+        screen_mean = self._last_frame.mean()
+        is_dark = screen_mean < threshold
+
+        # Detect transition: was dark, now light
+        reset_detected = self._was_dark and not is_dark
+        if reset_detected:
+            self._was_dark = False
+        else:
+            self._was_dark = is_dark
+
+        return reset_detected, is_dark
+
     def reset(self) -> None:
         """Reset pose/velocity history on episode reset."""
         self.pose_history.clear()
         self.timestamp_history.clear()
         self._last_corners = None
+        self._was_dark = False
         logger.debug("V2 obs builder reset")
 
     def close(self) -> None:

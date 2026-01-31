@@ -279,11 +279,12 @@ class LinuxGamepadHandler:
         self.device.emit(btn, 0)  # Release
 
     def press_reset_combo(self) -> None:
-        """Press Start button to trigger restart in DCL.
+        """Press B button to recover drone in DCL.
 
-        More reliable than keyboard input in Proton environment.
+        B = recover drone (resets position)
+        Y = restart race (full restart)
         """
-        self.press_button("start", duration=0.15)
+        self.press_button("b", duration=0.15)
         logger.debug("Reset button pressed")
 
     def close(self) -> None:

@@ -67,9 +67,8 @@ class EndCondition:
         # State tracking
         self._last_gate_time: float = 0.0
         self._episode_start_time: float = 0.0
-        self._pose_history: deque[NDArray[np.float32]] = deque(maxlen=crash_window)
-        self._obs_history: deque[NDArray[np.float32]] = deque(maxlen=static_window)
-        self._had_high_variance = False
+        self._pose_history: deque[NDArray[np.float32]] = deque(maxlen=2)  # Only need last 2 for delta
+        self._respawned = False
 
     def reset(self) -> None:
         """Reset state for new episode."""
@@ -77,8 +76,7 @@ class EndCondition:
         self._last_gate_time = current_time
         self._episode_start_time = current_time
         self._pose_history.clear()
-        self._obs_history.clear()
-        self._had_high_variance = False
+        self._respawned = False
         logger.debug("EndCondition reset")
 
     def on_gate_passed(self) -> None:
@@ -120,51 +118,35 @@ class EndCondition:
             logger.info(f"Episode timeout: {elapsed:.1f}s since last gate")
         return timed_out
 
-    def _check_crash(self, obs: NDArray[np.float32]) -> bool:
-        """Check for crash based on pose patterns.
+    def _check_respawn(self, obs: NDArray[np.float32]) -> bool:
+        """Check for respawn by detecting position teleport.
 
-        Crash detection:
-        1. High pose variance (shaking during crash)
-        2. Followed by static observations (respawn/stuck)
+        When drone crashes, DCL auto-recovers by teleporting back to start.
+        We detect this as a sudden large jump in position.
 
         Args:
             obs: Current stacked observation.
 
         Returns:
-            True if crash detected.
+            True if respawn detected.
         """
         single_obs = self._extract_latest_frame(obs)
         pose = self._get_delta_pose(single_obs)
 
-        # Update histories
+        # Store previous pose for comparison
+        prev_pose = self._pose_history[-1] if self._pose_history else None
         self._pose_history.append(pose.copy())
-        self._obs_history.append(single_obs.copy())
 
-        # Need enough history for detection
-        if len(self._pose_history) < self.crash_window:
+        if prev_pose is None:
             return False
 
-        # Step 1: Check for high pose variance (crash shaking)
-        pose_array = np.array(self._pose_history)
-        pose_variance = np.var(pose_array, axis=0).sum()
+        # Check for large position jump (teleport) - just translation (first 3 elements)
+        position_delta = np.linalg.norm(pose[:3] - prev_pose[:3])
 
-        if pose_variance > self.pose_variance_threshold:
-            self._had_high_variance = True
-            logger.debug(f"High pose variance detected: {pose_variance:.4f}")
-
-        # Step 2: Check for static observations after high variance
-        if self._had_high_variance and len(self._obs_history) >= self.static_window:
-            obs_array = np.array(list(self._obs_history)[-self.static_window:])
-            # Calculate max change between consecutive frames
-            obs_diffs = np.abs(np.diff(obs_array, axis=0))
-            max_change = obs_diffs.max()
-
-            if max_change < self.static_threshold:
-                logger.info(
-                    f"Crash detected: high variance + static "
-                    f"(max_change={max_change:.6f})"
-                )
-                return True
+        if position_delta > self.pose_variance_threshold:
+            logger.info(f"Respawn detected: position jump {position_delta:.2f}")
+            self._respawned = True
+            return True
 
         return False
 
@@ -192,36 +174,16 @@ class EndCondition:
             "crash": False,
         }
 
-        # Check timeout (truncation, not termination)
-        if self._check_timeout():
-            info["timeout"] = True
-            return False, True, info
-
-        # Check crash (true termination)
-        if self._check_crash(obs):
-            info["crash"] = True
-            return True, False, info
-
+        # No termination here - only dark screen detection in env ends episodes
         return False, False, info
 
     def is_crashed(self) -> bool:
-        """Check if the most recent check detected a crash.
+        """Check if the most recent check detected a respawn.
 
         Returns:
-            True if crash was detected.
+            True if respawn was detected (indicates crash happened).
         """
-        # Check if we have static observations after high variance
-        if not self._had_high_variance:
-            return False
-
-        if len(self._obs_history) < self.static_window:
-            return False
-
-        obs_array = np.array(list(self._obs_history)[-self.static_window:])
-        obs_diffs = np.abs(np.diff(obs_array, axis=0))
-        max_change = obs_diffs.max()
-
-        return max_change < self.static_threshold
+        return self._respawned
 
     def get_episode_time(self) -> float:
         """Get time elapsed in current episode.

@@ -56,17 +56,16 @@ class DCLResetter:
     def trigger_reset(self, blocking: bool = False) -> None:
         """Trigger a reset in DCL.
 
-        Sends Start button press and begins cooldown period.
+        Sends B button press to recover drone and begins cooldown period.
 
         Args:
             blocking: If True, block until cooldown completes.
                       If False (default), return immediately and use
                       is_cooling_down() to check status.
         """
-        logger.info("Triggering DCL reset...")
+        logger.info("Episode reset (DCL auto-recovers)")
 
-        # Send reset button
-        self.gamepad.press_reset_combo()
+        # No button press - DCL auto-recovers on crash
 
         # Begin cooldown
         self._cooldown_start = time.time()

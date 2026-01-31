@@ -1,69 +1,56 @@
 # MonoRace-Style Drone Racing Simulator
 
-High-throughput physics-based drone racing simulator for RL training. Inspired by MonoRace (SOTA 2025 A2RL winner), this simulator enables fast policy iteration without requiring external game engines, visual rendering, or the DCL game.
+GPU-accelerated physics-based drone racing simulator for RL training. Inspired by MonoRace (SOTA 2025 A2RL winner), this simulator enables fast policy iteration without requiring external game engines, visual rendering, or the DCL game.
 
 ## Overview
 
-This simulator replaces the DCL dependency for RL training with a fast, state-based physics simulation that provides:
+This simulator replaces the DCL dependency for RL training with a fast, GPU-batched physics simulation that provides:
 
-1. **High Throughput**: 25,000+ environment steps/second with vectorized environments
+1. **High Throughput**: ~50k PPO training steps/sec with 8192 envs (1B steps in ~5.5 hours)
 2. **Ground Truth State**: Direct access to drone position, velocity, orientation for reward computation
-3. **Domain Randomization**: 50+ parameters randomized per episode for sim-to-real transfer
+3. **GPU-Batched Physics**: All physics computed on GPU with PyTorch
 4. **Seamless Integration**: Same 150D observation format as `PerceptionObsBuilderV2`
 
 ## Architecture Integration
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        TRAINING PIPELINE                                    │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │  DroneRacingSimEnv (State-Based)                                    │   │
-│  │  ─────────────────────────────────────────────────────────────────  │   │
-│  │  • Quadrotor dynamics (MonoRace equations)                          │   │
-│  │  • Gate collision/pass detection                                    │   │
-│  │  • Domain randomization (50+ parameters)                            │   │
-│  │  • 25,000+ steps/sec (no rendering)                                 │   │
-│  │                                                                     │   │
-│  │  Observation (150D - matches existing architecture):                │   │
-│  │    [pose(6) | covariance(6) | corner_conf(4) | velocity(6) |        │   │
-│  │     latent(128)]                                                    │   │
-│  └──────────────────────────────────┬──────────────────────────────────┘   │
-│                                     │                                       │
-│                                     ▼                                       │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │  EXISTING: mHC Policy (3×64×4 streams)                              │   │
-│  │  ─────────────────────────────────────────────────────────────────  │   │
-│  │  • Same architecture for BC and RL                                  │   │
-│  │  • BC warm-start → PPO fine-tuning                                  │   │
-│  │  • 150D input → 4D action                                           │   │
-│  └──────────────────────────────────┬──────────────────────────────────┘   │
-│                                     │                                       │
-│                                     ▼                                       │
-│  ┌─────────────────────────────────────────────────────────────────────┐   │
-│  │  EXISTING: RacingRewardV2 (unchanged)                               │   │
-│  │  ─────────────────────────────────────────────────────────────────  │   │
-│  │  • Progress: distance reduction to gate center                      │   │
-│  │  • Gate pass: sparse +20 bonus                                      │   │
-│  │  • Hinge: keep gate corners in simulated FOV                        │   │
-│  │  • Smoothness: ||a_t - a_{t-1}||²                                   │   │
-│  │  • Crash: -100 collision penalty                                    │   │
-│  └─────────────────────────────────────────────────────────────────────┘   │
-│                                                                             │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                        DEPLOYMENT PIPELINE                                  │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  ┌──────────────┐      ┌──────────────────┐      ┌──────────────────┐      │
-│  │ Real Camera  │ ──→  │ PerceptionModelV2│ ──→  │ Trained mHC      │      │
-│  │ + IMU        │      │ (TII-trained)    │      │ Policy           │      │
-│  └──────────────┘      │                  │      │                  │      │
-│                        │ corners → pose   │      │ 150D → 4D action │      │
-│                        │ latent context   │      │                  │      │
-│                        └──────────────────┘      └──────────────────┘      │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
++-----------------------------------------------------------------------------+
+|                        TRAINING PIPELINE                                    |
++-----------------------------------------------------------------------------+
+|                                                                             |
+|  +---------------------------------------------------------------------+   |
+|  |  DroneRacingSimEnv (GPU-Batched)                                    |   |
+|  |  -----------------------------------------------------------------  |   |
+|  |  * Quadrotor dynamics (MonoRace equations, GPU-batched)             |   |
+|  |  * Gate collision/pass detection (batched)                          |   |
+|  |  * ~50k PPO training steps/sec with 8192 envs                       |   |
+|  |                                                                     |   |
+|  |  Observation (150D - matches existing architecture):                |   |
+|  |    [pose(6) | covariance(6) | corner_conf(4) | velocity(6) |        |   |
+|  |     latent(128)]                                                    |   |
+|  +----------------------------------+----------------------------------+   |
+|                                     |                                       |
+|                                     v                                       |
+|  +---------------------------------------------------------------------+   |
+|  |  EXISTING: mHC Policy (3x64x4 streams)                              |   |
+|  |  -----------------------------------------------------------------  |   |
+|  |  * Same architecture for BC and RL                                  |   |
+|  |  * BC warm-start -> PPO fine-tuning                                 |   |
+|  |  * 150D input -> 4D action                                          |   |
+|  +----------------------------------+----------------------------------+   |
+|                                     |                                       |
+|                                     v                                       |
+|  +---------------------------------------------------------------------+   |
+|  |  EXISTING: RacingRewardV2 (unchanged)                               |   |
+|  |  -----------------------------------------------------------------  |   |
+|  |  * Progress: distance reduction to gate center                      |   |
+|  |  * Gate pass: sparse +20 bonus                                      |   |
+|  |  * Hinge: keep gate corners in simulated FOV                        |   |
+|  |  * Smoothness: ||a_t - a_{t-1}||^2                                  |   |
+|  |  * Crash: -100 collision penalty                                    |   |
+|  +---------------------------------------------------------------------+   |
+|                                                                             |
++-----------------------------------------------------------------------------+
 ```
 
 ## Quick Start
@@ -71,23 +58,43 @@ This simulator replaces the DCL dependency for RL training with a fast, state-ba
 ```python
 from drone_racing.sim import DroneRacingSimEnv
 
-# Create environment
+# GPU-batched physics simulation (default)
 env = DroneRacingSimEnv(
-    track="oval",           # oval, figure8, split_s, random, straight
-    domain_rand=True,       # Enable domain randomization
-    render_mode=None,       # None for max speed, "human" for visualization
+    num_envs=256,           # Batched on GPU
+    device="cuda",
+    track="oval",
+    domain_rand=False,      # Not yet implemented for GPU
 )
 
-# Standard Gymnasium interface
-obs, info = env.reset()
+# VectorEnv-like interface
+obs, info = env.reset()     # obs.shape = (256, 150)
+
 for _ in range(1000):
-    action = env.action_space.sample()
-    obs, reward, terminated, truncated, info = env.step(action)
-    if terminated or truncated:
-        obs, info = env.reset()
+    actions = np.random.uniform(-1, 1, (256, 4)).astype(np.float32)
+    obs, rewards, terminated, truncated, info = env.step(actions)
 
 env.close()
 ```
+
+## Performance
+
+### PPO Training (mHC Policy)
+
+| Num Envs | PPO Training | 100M Steps | 1B Steps |
+|----------|--------------|------------|----------|
+| 8192 | ~50k steps/sec | ~33 min | ~5.5 hrs |
+
+RTX 4070 with 8192 envs (default).
+
+### Environment Stepping (Raw)
+
+Pure env.step() throughput without PPO overhead (for reference):
+
+| Num Envs | Throughput |
+|----------|------------|
+| 8192 | ~670k steps/sec |
+| 16384 | ~1.1M steps/sec |
+| 32768 | ~1.7M steps/sec |
 
 ## Action Space
 
@@ -155,7 +162,7 @@ confidence = clip(1.0 - distance/40.0, 0.3, 1.0) * edge_penalty
 **State Vector (13D internal)**:
 ```
 [x, y, z, vx, vy, vz, qw, qx, qy, qz, wx, wy, wz]
- └─ Position ─┘  └─ Velocity ─┘  └─ Quaternion ─┘  └─ Angular Vel ─┘
+ +- Position -+  +- Velocity -+  +- Quaternion -+  +- Angular Vel -+
      (world)        (world)                          (body frame)
 ```
 
@@ -163,44 +170,44 @@ confidence = clip(1.0 - distance/40.0, 0.3, 1.0) * edge_penalty
 
 **Position dynamics:**
 ```
-ṗ = v
+p_dot = v
 ```
 
 **Velocity dynamics (world frame):**
 ```
-v̇ = R @ f_specific + g
+v_dot = R @ f_specific + g
 
 where f_specific = [
     -k_x * v_body_x,                    # X drag
     -k_y * v_body_y,                    # Y drag
-    T_total / m - k_z * v_body_z²       # Thrust - Z drag (quadratic)
+    T_total / m - k_z * v_body_z^2      # Thrust - Z drag (quadratic)
 ]
 ```
 
 **Orientation dynamics (quaternion):**
 ```
-q̇ = 0.5 * q ⊗ [0, ω]
+q_dot = 0.5 * q * [0, omega]
 ```
 
 **Angular velocity dynamics:**
 ```
-ω̇ = J⁻¹ @ (τ - ω × (J @ ω) - τ_gyro)
+omega_dot = J^-1 @ (tau - omega x (J @ omega) - tau_gyro)
 
 where:
-    τ = motor torques from thrust differentials
-    τ_gyro = gyroscopic coupling (J_rotor * Ω_rotor × ω)
+    tau = motor torques from thrust differentials
+    tau_gyro = gyroscopic coupling (J_rotor * Omega_rotor x omega)
 ```
 
 ### Motor Response Model
 
 ```
-ω_motor = (ω_max - ω_min) * √(k*u² + (1-k)*u) + ω_min
+omega_motor = (omega_max - omega_min) * sqrt(k*u^2 + (1-k)*u) + omega_min
 ```
 
 Where:
 - `u` is the normalized command [0, 1]
 - `k` is the nonlinearity parameter (default 0.5)
-- First-order response with time constant τ
+- First-order response with time constant tau
 
 ### Motor Mixing Matrix (X-configuration)
 
@@ -228,14 +235,14 @@ Motor 4:   [1,       1,   -1,     -1]   (CW)
 | Parameter | Value | Unit | Description |
 |-----------|-------|------|-------------|
 | Mass | 0.5 | kg | Total drone mass |
-| J_x, J_y | 0.0023 | kg·m² | Roll/pitch inertia |
-| J_z | 0.004 | kg·m² | Yaw inertia |
+| J_x, J_y | 0.0023 | kg*m^2 | Roll/pitch inertia |
+| J_z | 0.004 | kg*m^2 | Yaw inertia |
 | k_drag_xy | 0.1 | - | Lateral drag coefficient |
 | k_drag_z | 0.2 | - | Vertical drag coefficient |
 | Arm length | 0.1 | m | Motor to CoM distance |
-| Motor τ | 0.02 | s | Motor time constant |
-| ω_min | 100 | rad/s | Min motor speed |
-| ω_max | 2000 | rad/s | Max motor speed |
+| Motor tau | 0.02 | s | Motor time constant |
+| omega_min | 100 | rad/s | Min motor speed |
+| omega_max | 2000 | rad/s | Max motor speed |
 | k_thrust | 1e-5 | - | Thrust coefficient |
 | k_torque | 1e-7 | - | Torque coefficient |
 
@@ -266,13 +273,13 @@ Gate frame:
 - Z-axis: forward (pass-through direction)
 
          Y
-         ↑
-    TL ──┬── TR
-       │ │ │
-   ←X──┼─O─┼──X→   O = origin
-       │ │ │
-    BL ──┴── BR
-         ↓
+         ^
+    TL --+-- TR
+       | | |
+   <X--+-O-+--X>   O = origin
+       | | |
+    BL --+-- BR
+         v
          Y
 
     Pass direction: into page (Z+)
@@ -337,81 +344,26 @@ def check_collision(drone_pos, gate, drone_radius=0.15):
 
 ---
 
-## Domain Randomization
-
-Critical for sim-to-real transfer. Parameters randomized per episode:
-
-| Parameter | Nominal | Range | Purpose |
-|-----------|---------|-------|---------|
-| **Mass** | 0.5 kg | ±20% | Weight variation |
-| **Inertia J_x, J_y** | 0.0023 | ±40% | Roll/pitch dynamics |
-| **Inertia J_z** | 0.004 | ±40% | Yaw dynamics |
-| **Drag k_x, k_y** | 0.1 | ±50% | Lateral air resistance |
-| **Drag k_z** | 0.2 | ±40% | Vertical air resistance |
-| **Motor k_thrust** | 1e-5 | ±30% | Thrust coefficient |
-| **Motor k_torque** | 1e-7 | ±30% | Torque coefficient |
-| **Motor time constant** | 20ms | ±50% | Motor response speed |
-| **COM offset** | 0 | ±2cm | Center of mass shift |
-| **Control latency** | 0ms | 0-20ms | Simulated delay |
-
-### Implementation
-
-```python
-def randomize_params(nominal: QuadrotorParams, rng) -> QuadrotorParams:
-    p = nominal.copy()
-
-    # Mass: ±20%
-    p.mass *= 1 + rng.uniform(-0.2, 0.2)
-
-    # Inertia: ±40%
-    p.J *= 1 + rng.uniform(-0.4, 0.4, size=3)
-
-    # Drag: ±50% for x,y, ±40% for z
-    p.k_drag[0] *= 1 + rng.uniform(-0.5, 0.5)
-    p.k_drag[1] *= 1 + rng.uniform(-0.5, 0.5)
-    p.k_drag[2] *= 1 + rng.uniform(-0.4, 0.4)
-
-    # Motor coefficients: ±30%
-    p.k_thrust *= 1 + rng.uniform(-0.3, 0.3)
-    p.k_torque *= 1 + rng.uniform(-0.3, 0.3)
-
-    # Motor time constant: ±50%
-    p.motor_tau *= 1 + rng.uniform(-0.5, 0.5)
-
-    # COM offset: ±2cm
-    p.com_offset = rng.uniform(-0.02, 0.02, size=3)
-
-    # Latency: 0-2 physics steps (0-20ms)
-    p.latency_steps = rng.integers(0, 3)
-
-    return p
-```
-
----
-
 ## Track Types
 
 ### Predefined Tracks
 
 ```python
 # 4-gate oval
-env = DroneRacingSimEnv(track="oval")
+env = DroneRacingSimEnv(num_envs=256, track="oval")
 
-# Figure-8 with altitude changes (8 gates)
-env = DroneRacingSimEnv(track="figure8")
-
-# Split-S maneuver from Swift paper (6 gates)
-env = DroneRacingSimEnv(track="split_s")
+# Snake track (challenging S-curves, 6 gates)
+env = DroneRacingSimEnv(num_envs=256, track="snake")
 
 # Straight line for testing (5 gates)
-env = DroneRacingSimEnv(track="straight")
+env = DroneRacingSimEnv(num_envs=256, track="straight")
 ```
 
 ### Random Track Generation
 
 ```python
 # Random track with 7 gates
-env = DroneRacingSimEnv(track="random", random_track_gates=7)
+env = DroneRacingSimEnv(num_envs=256, track="random", random_track_gates=7)
 ```
 
 Random tracks ensure:
@@ -427,9 +379,9 @@ Uses existing `RacingRewardV2` **unchanged**. The sim provides the data it needs
 
 | Component | Data from Sim | Formula |
 |-----------|---------------|---------|
-| **Hinge Penalty** | `corners` [4, 2] | `-λ·exp(k·(d_max - threshold))` |
-| **Progress** | `pose[2]` (tz) | `φ(s_t) - φ(s_{t-1})` where `φ = -tz` |
-| **Smoothness** | `action` | `-λ·Σ(aₜ - aₜ₋₁)²` |
+| **Hinge Penalty** | `corners` [4, 2] | `-lambda*exp(k*(d_max - threshold))` |
+| **Progress** | `pose[2]` (tz) | `phi(s_t) - phi(s_{t-1})` where `phi = -tz` |
+| **Smoothness** | `action` | `-lambda*sum((a_t - a_{t-1})^2)` |
 | **Gate Pass** | Physics detection | `+20` sparse |
 | **Velocity** | `velocity` | Curriculum-based penalty |
 | **Crash** | `is_crashed` | `-100` sparse |
@@ -477,16 +429,16 @@ Episodes terminate on:
 |-----------|--------|
 | `z < ground_height` | Ground collision |
 | `z > ceiling_height` | Ceiling collision |
-| `‖xy‖ > arena_radius` | Out of bounds |
+| `||xy|| > arena_radius` | Out of bounds |
 | Gate collision | Hit gate frame |
-| `‖roll‖ or ‖pitch‖ > 0.8π` | Flipped over |
+| `||roll|| or ||pitch|| > 0.8*pi` | Flipped over |
 | `steps > max_steps` | Time limit (truncation) |
 
 ---
 
 ## Training
 
-### Basic Training
+### Basic Training (GPU-accelerated)
 
 ```bash
 python scripts/train_rl_sim.py
@@ -495,28 +447,50 @@ python scripts/train_rl_sim.py
 ### With Options
 
 ```bash
-python scripts/train_rl_sim.py \
-    --timesteps 10000000 \
-    --n-envs 16 \
-    --track random \
-    --domain-rand \
-    --device cuda
+# 100M steps (~1.6 hrs on RTX 4070)
+python scripts/train_rl_sim.py --timesteps 100000000
+
+# With visual monitoring of env 0
+python scripts/train_rl_sim.py --monitor-env
+
+# With throughput benchmark
+python scripts/train_rl_sim.py --benchmark
+
+# Resume from checkpoint
+python scripts/train_rl_sim.py --resume checkpoints/sim_rl/ppo_sim.interrupted.zip
+
+# CPU fallback (for debugging)
+python scripts/train_rl_sim.py --cpu --n-envs 8
 ```
 
 ### All Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--timesteps` | 10M | Total training steps |
-| `--n-envs` | 8 | Parallel environments |
-| `--track` | oval | Track type |
-| `--domain-rand` | True | Enable domain randomization |
+| `--timesteps` | 1B | Total training steps |
+| `--n-envs` | 8192 | Parallel environments |
+| `--track` | snake | Track type |
 | `--learning-rate` | 3e-4 | PPO learning rate |
-| `--n-steps` | 2048 | Steps per rollout |
-| `--batch-size` | 64 | Minibatch size |
-| `--save-interval` | 100k | Checkpoint frequency |
+| `--n-steps` | 128 | Steps per rollout (128 × 8192 = ~1M samples/update) |
+| `--batch-size` | 8192 | Minibatch size |
+| `--save-interval` | 100k | Checkpoint frequency (keeps last 10 + best) |
 | `--seed` | None | Random seed |
-| `--render` | False | Enable visualization |
+| `--cpu` | False | Use CPU mode instead of GPU |
+| `--monitor-env` | False | Enable visualization of env 0 |
+| `--benchmark` | False | Run throughput benchmark before training |
+
+### PPO Update Frequency
+
+With defaults (8192 envs, n_steps=128):
+- **~1M samples per update** (128 × 8192)
+- **~50 updates per minute** at 50k steps/sec
+- Policy improves continuously during training
+
+### Checkpointing
+
+- Saves every 100k steps
+- **Keeps only last 10** checkpoints (auto-cleanup)
+- **Saves best model** separately (`ppo_sim_best.zip`) based on mean episode reward
 
 ### BC Warm-Start
 
@@ -531,41 +505,15 @@ checkpoints/bc_policy.pt
 
 ## Visualization
 
-### Render Modes
+### Monitor Mode
 
-| Mode | Output | Use Case | Throughput |
-|------|--------|----------|------------|
-| `None` (default) | Nothing | Training | 25,000+ steps/sec |
-| `"human"` | Live matplotlib window | Debugging, watching policy | ~50 steps/sec |
-| `"rgb_array"` | NumPy array `[H, W, 3]` | Recording videos | ~50 steps/sec |
+Use `--monitor-env` to render env 0 while training continues on all envs:
 
-### Usage Examples
-
-```python
-# No rendering (fastest - use for training)
-env = DroneRacingSimEnv(render_mode=None)
-
-# Live visualization window
-env = DroneRacingSimEnv(render_mode="human")
-obs, _ = env.reset()
-for _ in range(100):
-    action = policy(obs)
-    obs, reward, terminated, truncated, info = env.step(action)
-    env.render()  # Updates the window
-
-# Get frames for video recording
-env = DroneRacingSimEnv(render_mode="rgb_array")
-frames = []
-obs, _ = env.reset()
-for _ in range(100):
-    obs, reward, terminated, truncated, info = env.step(action)
-    frame = env.render()  # Returns [H, W, 3] numpy array
-    frames.append(frame)
-
-# Save as video (requires imageio)
-import imageio
-imageio.mimsave("episode.mp4", frames, fps=50)
+```bash
+python scripts/train_rl_sim.py --n-envs 256 --monitor-env
 ```
+
+This displays a live 3D view of env 0 without significantly impacting training throughput.
 
 ### What the Visualization Shows
 
@@ -573,15 +521,15 @@ The renderer is a **simple matplotlib 3D debug view** (not photorealistic):
 
 ```
         Z
-        ↑
-        │   [Gate 2]
-        │      ╱
-        │ ────●────→ velocity
-        │    ╱│╲
-        │   ╱ │ ╲ trajectory
-        │  ╱  │
+        ^
+        |   [Gate 2]
+        |      /
+        | ----*----> velocity
+        |    /|\
+        |   / | \ trajectory
+        |  /  |
    [Gate 1]   [Gate 3]
-        └──────────────→ X
+        +----------------> X
 ```
 
 Elements displayed:
@@ -591,74 +539,26 @@ Elements displayed:
 - **Velocity**: Cyan arrow showing current velocity direction
 - **Ground plane**: Gray grid at z=0
 
-### Eval Scripts with Rendering
-
-```bash
-# No visualization (fast)
-python scripts/eval_bc_sim.py
-
-# With live 3D window
-python scripts/eval_bc_sim.py --render
-python scripts/eval_rl_sim.py --render
-```
-
-**Note**: Rendering reduces throughput from 25,000+ to ~50 steps/sec. Always use `render_mode=None` for training.
-
----
-
-## Performance
-
-### Single Environment
-
-| Hardware | Throughput |
-|----------|------------|
-| CPU only | ~5,000 steps/sec |
-| With NumPy | ~10,000 steps/sec |
-
-### Vectorized Environments
-
-RL is sample-inefficient—PPO needs millions of steps to learn. Running environments in parallel collects experience N times faster:
-
-- **DummyVecEnv**: Runs N envs sequentially in one process (simple, good for fast envs)
-- **SubprocVecEnv**: Runs N envs in separate processes (true parallelism)
-
-Each `env.step()` advances all N environments simultaneously, returning batched observations/rewards. With `n_steps=2048` and `n_envs=8`, PPO collects 16,384 transitions per update.
-
-| Envs | Type | Throughput |
-|------|------|------------|
-| 8 | SubprocVecEnv | ~25,000 steps/sec |
-| 16 | SubprocVecEnv | ~40,000 steps/sec |
-
-Tune with `--n-envs`. 8 is a good default for most machines.
-
-### Training Time Estimates
-
-| Timesteps | 8 envs @ 25k/s | 16 envs @ 40k/s |
-|-----------|----------------|-----------------|
-| 1M | 40 sec | 25 sec |
-| 10M | 7 min | 4 min |
-| 100M | 1.1 hr | 42 min |
-
 ---
 
 ## File Structure
 
 ```
 drone_racing/sim/
-├── __init__.py      # Module exports
-├── dynamics.py      # Quadrotor physics (MonoRace equations)
-├── gates.py         # Gate system (pass/collision detection)
-├── env.py           # Gymnasium environment
-├── renderer.py      # Matplotlib 3D visualization
-└── README.md        # This file
++-- __init__.py      # Module exports
++-- dynamics.py      # GPU-batched quadrotor physics
++-- gates.py         # GPU-batched gate detection
++-- env.py           # GPU-batched Gymnasium environment + SB3 wrapper
++-- renderer.py      # Matplotlib 3D visualization
++-- README.md        # This file
 
 scripts/
-├── train_rl_sim.py  # PPO training with BC warm-start
-├── eval_bc_sim.py   # Evaluate BC policy in sim
-└── eval_rl_sim.py   # Evaluate RL policy in sim
++-- train_rl_sim.py  # PPO training with BC warm-start
++-- eval_bc_sim.py   # Evaluate BC policy in sim
++-- eval_rl_sim.py   # Evaluate RL policy in sim
 
 tests/
-└── test_sim.py      # 31 unit tests
++-- test_dynamics_torch.py  # GPU physics tests
 ```
 
 ---
@@ -666,17 +566,15 @@ tests/
 ## Testing
 
 ```bash
-pytest tests/test_sim.py -v
+pytest tests/test_dynamics_torch.py -v
 ```
 
 Tests cover:
-- Physics equations and integration
+- Quaternion operations equivalence
+- Physics step equivalence
 - Gate pass detection
-- Collision detection
-- Environment interface
 - Observation format
-- Reward integration
-- Throughput benchmarks
+- GPU throughput benchmarks
 
 ---
 
@@ -684,11 +582,11 @@ Tests cover:
 
 ### The Problem
 
-This sim trains with "perfect perception" (ground truth state → 150D). Real deployment uses learned perception which may have errors:
+This sim trains with "perfect perception" (ground truth state -> 150D). Real deployment uses learned perception which may have errors:
 
 ```
-SIM:   Ground truth pos → simulated 150D → Policy → Works great
-REAL:  Camera → PerceptionV2 → noisy 150D → Policy → May fail
+SIM:   Ground truth pos -> simulated 150D -> Policy -> Works great
+REAL:  Camera -> PerceptionV2 -> noisy 150D -> Policy -> May fail
 ```
 
 ### Mitigations
@@ -698,11 +596,10 @@ REAL:  Camera → PerceptionV2 → noisy 150D → Policy → May fail
 env = DroneRacingSimEnv(
     obs_noise_pose=0.05,      # Noise std on pose
     obs_noise_velocity=0.1,   # Noise std on velocity
-    obs_noise_dropout=0.05,   # Random corner confidence drops
 )
 ```
 
-2. **Domain Randomization**: Makes policy robust to dynamics variations
+2. **Domain Randomization**: Makes policy robust to dynamics variations (not yet implemented for GPU)
 
 3. **Test perception separately**: Run `live_perception.py` on target footage
 
@@ -724,10 +621,10 @@ env = DroneRacingSimEnv(
 
 | Aspect | Simulator | DCL |
 |--------|-----------|-----|
-| **Throughput** | 25,000+ steps/sec | ~50 steps/sec |
-| **Dependencies** | None | Steam, Proton, X11, uinput |
+| **Throughput** | ~50k steps/sec (PPO) | ~50 steps/sec |
+| **Dependencies** | PyTorch + CUDA | Steam, Proton, X11, uinput |
 | **State access** | Ground truth | Screen capture only |
-| **Perception** | Simulated | Real (camera → model) |
+| **Perception** | Simulated | Real (camera -> model) |
 | **Physics** | Approximate | Game engine |
 | **Best for** | Policy training | Validation |
 
@@ -738,35 +635,50 @@ env = DroneRacingSimEnv(
 ### DroneRacingSimEnv
 
 ```python
-class DroneRacingSimEnv(gym.Env):
+class DroneRacingSimEnv:
     def __init__(
         self,
-        render_mode: str = None,          # "human" or "rgb_array"
-        track: str = "oval",              # Track type
-        random_track_gates: int = 5,      # Gates for random tracks
-        domain_rand: bool = True,         # Enable randomization
-        physics_dt: float = 0.01,         # Physics timestep
-        control_dt: float = 0.02,         # Control timestep
-        max_steps: int = 2000,            # Episode length limit
-        spawn_noise_pos: float = 1.0,     # Spawn position noise
-        spawn_noise_yaw: float = 0.3,     # Spawn orientation noise
-        spawn_distance: float = 5.0,      # Start distance from gate
-        obs_noise_pose: float = 0.05,     # Observation noise
+        num_envs: int = 256,          # Number of parallel environments
+        device: str = "cuda",          # "cuda" or "cpu"
+        track: str = "snake",          # Track type
+        random_track_gates: int = 5,   # Gates for random tracks
+        domain_rand: bool = False,     # Not implemented for GPU
+        physics_dt: float = 0.01,      # Physics timestep
+        control_dt: float = 0.02,      # Control timestep
+        max_steps: int = 2000,         # Episode length limit
+        spawn_noise_pos: float = 1.0,  # Spawn position noise
+        spawn_noise_yaw: float = 0.3,  # Spawn orientation noise
+        spawn_distance: float = 3.46,  # Start distance from gate
+        obs_noise_pose: float = 0.05,  # Observation noise
         obs_noise_velocity: float = 0.1,
-        obs_noise_dropout: float = 0.05,
-        camera_fov: float = 90.0,         # Simulated camera FOV
-        drone_radius: float = 0.15,       # Collision radius
-        ground_height: float = 0.3,       # Ground collision threshold
-        ceiling_height: float = 10.0,     # Ceiling collision threshold
-        arena_radius: float = 50.0,       # Arena boundary
-        seed: int = None,                 # Random seed
+        camera_fov: float = 150.0,     # Simulated camera FOV
+        camera_tilt: float = -30.0,    # Camera tilt angle
+        drone_radius: float = 0.15,    # Collision radius
+        ground_height: float = 0.3,    # Ground collision threshold
+        ceiling_height: float = 10.0,  # Ceiling collision threshold
+        arena_radius: float = 50.0,    # Arena boundary
+        seed: int = None,              # Random seed
     )
 
     def reset(self, seed=None, options=None) -> tuple[np.ndarray, dict]
-    def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]
-    def render(self) -> Optional[np.ndarray]
+    def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]
     def close(self) -> None
     def set_curriculum_stage(self, stage: int) -> None
+```
+
+### SB3VecEnvWrapper
+
+Wraps `DroneRacingSimEnv` for Stable Baselines 3 compatibility:
+
+```python
+from drone_racing.sim import DroneRacingSimEnv, SB3VecEnvWrapper
+
+env = DroneRacingSimEnv(num_envs=256, device="cuda")
+vec_env = SB3VecEnvWrapper(env)
+
+# Now compatible with SB3
+from stable_baselines3 import PPO
+model = PPO("MlpPolicy", vec_env)
 ```
 
 ### QuadrotorDynamics
@@ -775,14 +687,15 @@ class DroneRacingSimEnv(gym.Env):
 class QuadrotorDynamics:
     def __init__(
         self,
+        num_envs: int = 1,
+        device: str = "cuda",
         params: QuadrotorParams = None,
         dt: float = 0.01,           # Physics timestep
         control_dt: float = 0.02,   # Control timestep
     )
 
-    def reset(self, state: QuadrotorState = None) -> QuadrotorState
-    def step(self, action: np.ndarray) -> QuadrotorState
-    def get_body_velocity(self) -> np.ndarray
+    def reset(self, position=None, velocity=None, orientation=None, angular_velocity=None)
+    def step(self, actions: torch.Tensor)
 ```
 
 ### Gate
@@ -798,8 +711,18 @@ class Gate:
     def world_to_gate(self, point: np.ndarray) -> np.ndarray
     def gate_to_world(self, point: np.ndarray) -> np.ndarray
     def get_corners_world(self) -> np.ndarray  # [4, 3]
-    def check_pass(self, current: np.ndarray, prev: np.ndarray) -> bool
-    def check_collision(self, pos: np.ndarray, radius: float = 0.15) -> bool
+```
+
+### GateSystem
+
+```python
+class GateSystem:
+    def __init__(self, gates: list[Gate], num_envs: int, device: str)
+
+    def reset(self, env_indices: torch.Tensor = None)
+    def check_pass_batch(self, current: torch.Tensor, prev: torch.Tensor) -> torch.Tensor
+    def check_collision_batch(self, position: torch.Tensor, drone_radius: float) -> torch.Tensor
+    def get_relative_pose_batch(self, position: torch.Tensor, orientation: torch.Tensor) -> torch.Tensor
 ```
 
 ---
@@ -808,7 +731,7 @@ class Gate:
 
 ### Why build a custom simulator instead of using DCL?
 
-DCL runs at ~50 Hz (screen capture limited), giving ~50 steps/sec. The sim runs at 25,000+ steps/sec - a **500x speedup**. This makes hyperparameter search, architecture experiments, and long training runs practical.
+DCL runs at ~50 Hz (screen capture limited), giving ~50 steps/sec. The sim runs at ~50,000 PPO training steps/sec with 8192 envs - a **1000x speedup**. This makes hyperparameter search, architecture experiments, and long training runs practical.
 
 ### How does the sim fit with the perception model?
 
@@ -816,7 +739,7 @@ The sim outputs the same 150D observation format as `PerceptionObsBuilderV2`. At
 
 ### How does BC warm-start work with the sim?
 
-BC is trained on real TII piloted flight data (camera → perception → action). The BC weights initialize the RL policy. RL then fine-tunes in the sim. Same `mHCPolicyNetwork` architecture throughout.
+BC is trained on real TII piloted flight data (camera -> perception -> action). The BC weights initialize the RL policy. RL then fine-tunes in the sim. Same `mHCPolicyNetwork` architecture throughout.
 
 ### Why keep RacingRewardV2 unchanged?
 
@@ -826,10 +749,6 @@ The reward function is already designed to beat MonoRace. The sim provides the d
 
 **Intuitive**: `+1 = up (max thrust)`, `-1 = down (no thrust)`. This is inverted at the gamepad layer for Xbox compatibility when running in DCL.
 
-### Does rendering slow down training?
-
-Yes, significantly. `render_mode=None` (default) gives 25,000+ steps/sec. `render_mode="human"` drops to ~50 steps/sec. Only use rendering for debugging.
-
 ### How realistic is the physics?
 
-The physics follows MonoRace equations (quadrotor dynamics, motor response, drag). Domain randomization (mass, inertia, drag, latency) helps bridge sim-to-real. For accurate perception testing, use DCL or real hardware.
+The physics follows MonoRace equations (quadrotor dynamics, motor response, drag). Observation noise helps bridge sim-to-real. For accurate perception testing, use DCL or real hardware.

@@ -317,41 +317,61 @@ model.learn(total_timesteps=1_000_000)
 
 **Output:** `checkpoints/ppo_drone_racing.zip`
 
-### Phase 3b: RL Training in Simulator (Alternative)
+### Phase 3b: RL Training in Simulator (GPU-Accelerated)
 
-For faster iteration without DCL, train in the MonoRace-style physics simulator:
+For fast iteration without DCL, train in the GPU-vectorized physics simulator:
 
 **Run:** `python scripts/train_rl_sim.py`
 
 ```python
 from drone_racing.sim import DroneRacingSimEnv
 
-# High-throughput physics-based simulation
+# GPU-batched physics simulation (default)
 env = DroneRacingSimEnv(
-    track="oval",           # oval, figure8, split_s, random, straight
-    domain_rand=True,       # Randomize physics params each episode
+    num_envs=256,           # Batched on GPU
+    device="cuda",
+    track="oval",
+    domain_rand=False,      # Not yet implemented for GPU
 )
 
 # Same 150D observation space as real perception
-obs, info = env.reset()     # obs.shape = (150,)
+obs, info = env.reset()     # obs.shape = (256, 150)
 ```
 
 **Key Features:**
-- **25,000+ steps/sec** with vectorized environments (vs ~50 Hz with DCL)
-- **Domain randomization**: Mass, inertia, drag, motor response, latency
+- **~50k steps/sec** PPO training with 8192 envs (1B steps in ~5.5 hours)
+- GPU-batched physics (env stepping: ~700k+ steps/sec)
 - **Same observation format**: 150D hybrid state, seamless policy transfer
-- **No external dependencies**: Pure Python/NumPy physics
+- **Monitor env**: `--monitor-env` to render env 0 while others train
+
+**Training commands:**
+```bash
+# Default: 1B steps, 8192 envs (~5.5 hours on RTX 4070)
+python scripts/train_rl_sim.py
+
+# Shorter run
+python scripts/train_rl_sim.py --timesteps 100000000  # 100M steps, ~33 min
+
+# With visual monitoring of env 0
+python scripts/train_rl_sim.py --monitor-env
+
+# Resume from checkpoint
+python scripts/train_rl_sim.py --resume checkpoints/sim_rl/ppo_sim.interrupted.zip
+
+# CPU fallback (for debugging)
+python scripts/train_rl_sim.py --cpu --n-envs 8
+```
 
 **When to use simulator vs DCL:**
 
 | Scenario | Use Simulator | Use DCL |
 |----------|---------------|---------|
-| Initial policy training | ✓ | |
-| Hyperparameter search | ✓ | |
-| Architecture experiments | ✓ | |
-| Testing perception | | ✓ |
-| Final validation | | ✓ |
-| Real competition prep | | ✓ |
+| Initial policy training | Yes | |
+| Hyperparameter search | Yes | |
+| Architecture experiments | Yes | |
+| Testing perception | | Yes |
+| Final validation | | Yes |
+| Real competition prep | | Yes |
 
 See `drone_racing/sim/README.md` for detailed documentation.
 

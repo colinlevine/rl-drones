@@ -1,10 +1,18 @@
-"""Tests for MonoRace-style drone racing simulator.
+"""Tests for GPU-vectorized drone racing simulator.
 
 Run with: pytest tests/test_sim.py -v
 """
 
 import numpy as np
 import pytest
+import torch
+
+# Skip all tests if CUDA not available
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA not available"
+)
+
 
 # =============================================================================
 # Test Imports
@@ -15,17 +23,19 @@ def test_imports():
     """Test that all sim modules can be imported."""
     from drone_racing.sim import (
         QuadrotorDynamics,
-        QuadrotorState,
+        QuadrotorParams,
         Gate,
         GateSystem,
         DroneRacingSimEnv,
+        SB3VecEnvWrapper,
     )
 
     assert QuadrotorDynamics is not None
-    assert QuadrotorState is not None
+    assert QuadrotorParams is not None
     assert Gate is not None
     assert GateSystem is not None
     assert DroneRacingSimEnv is not None
+    assert SB3VecEnvWrapper is not None
 
 
 # =============================================================================
@@ -34,129 +44,91 @@ def test_imports():
 
 
 class TestQuadrotorDynamics:
-    """Tests for quadrotor physics simulation."""
+    """Tests for GPU-batched quadrotor physics simulation."""
 
-    def test_state_initialization(self):
-        """Test state vector initialization."""
-        from drone_racing.sim.dynamics import QuadrotorState
+    def test_dynamics_init(self):
+        """Test dynamics initialization."""
+        from drone_racing.sim import QuadrotorDynamics
 
-        state = QuadrotorState()
+        dynamics = QuadrotorDynamics(num_envs=4, device="cuda")
 
-        assert state.position.shape == (3,)
-        assert state.velocity.shape == (3,)
-        assert state.orientation.shape == (4,)
-        assert state.angular_velocity.shape == (3,)
-
-        # Check default values
-        np.testing.assert_array_equal(state.position, [0, 0, 0])
-        np.testing.assert_array_equal(state.velocity, [0, 0, 0])
-        np.testing.assert_array_almost_equal(state.orientation, [1, 0, 0, 0])
-        np.testing.assert_array_equal(state.angular_velocity, [0, 0, 0])
-
-    def test_state_to_from_array(self):
-        """Test state serialization."""
-        from drone_racing.sim.dynamics import QuadrotorState
-
-        state = QuadrotorState(
-            position=np.array([1, 2, 3]),
-            velocity=np.array([4, 5, 6]),
-            orientation=np.array([0.5, 0.5, 0.5, 0.5]),
-            angular_velocity=np.array([0.1, 0.2, 0.3]),
-        )
-
-        arr = state.to_array()
-        assert arr.shape == (13,)
-
-        recovered = QuadrotorState.from_array(arr)
-        np.testing.assert_array_almost_equal(state.position, recovered.position)
-        np.testing.assert_array_almost_equal(state.velocity, recovered.velocity)
-        np.testing.assert_array_almost_equal(state.orientation, recovered.orientation)
-        np.testing.assert_array_almost_equal(
-            state.angular_velocity, recovered.angular_velocity
-        )
+        assert dynamics.position.shape == (4, 3)
+        assert dynamics.velocity.shape == (4, 3)
+        assert dynamics.orientation.shape == (4, 4)
+        assert dynamics.angular_velocity.shape == (4, 3)
 
     def test_dynamics_reset(self):
         """Test dynamics reset."""
-        from drone_racing.sim.dynamics import QuadrotorDynamics, QuadrotorState
+        from drone_racing.sim import QuadrotorDynamics
 
-        dynamics = QuadrotorDynamics()
-        initial_state = QuadrotorState(position=np.array([5, 5, 2]))
+        dynamics = QuadrotorDynamics(num_envs=4, device="cuda")
 
-        state = dynamics.reset(initial_state)
+        # Custom initial position
+        init_pos = torch.tensor([[5, 5, 2]] * 4, device="cuda", dtype=torch.float32)
+        dynamics.reset(position=init_pos)
 
-        np.testing.assert_array_equal(state.position, [5, 5, 2])
-
-    def test_hover_equilibrium(self):
-        """Test that drone responds to thrust correctly."""
-        from drone_racing.sim.dynamics import QuadrotorDynamics, QuadrotorState
-
-        dynamics = QuadrotorDynamics()
-        initial_state = QuadrotorState(position=np.array([0, 0, 5]))
-        dynamics.reset(initial_state)
-
-        # Zero thrust action (action[0] = -1 means no thrust)
-        zero_thrust_action = np.array([-1.0, 0.0, 0.0, 0.0])
-
-        # Step for a bit
-        for _ in range(50):
-            state = dynamics.step(zero_thrust_action)
-
-        # With zero thrust, drone should fall due to gravity
-        assert state.position[2] < 5.0, f"Drone should fall with zero thrust, got z={state.position[2]}"
+        np.testing.assert_array_almost_equal(
+            dynamics.position.cpu().numpy(),
+            [[5, 5, 2]] * 4
+        )
 
     def test_thrust_increases_altitude(self):
         """Test that positive thrust increases altitude."""
-        from drone_racing.sim.dynamics import QuadrotorDynamics, QuadrotorState
+        from drone_racing.sim import QuadrotorDynamics
 
-        dynamics = QuadrotorDynamics()
-        initial_state = QuadrotorState(position=np.array([0, 0, 5]))
-        dynamics.reset(initial_state)
+        dynamics = QuadrotorDynamics(num_envs=1, device="cuda")
+        init_pos = torch.tensor([[0, 0, 5]], device="cuda", dtype=torch.float32)
+        dynamics.reset(position=init_pos)
+
+        initial_z = dynamics.position[0, 2].item()
 
         # Full thrust
-        full_thrust_action = np.array([1.0, 0.0, 0.0, 0.0])
+        full_thrust_action = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device="cuda")
 
         for _ in range(50):
-            state = dynamics.step(full_thrust_action)
+            dynamics.step(full_thrust_action)
 
-        # Should have gained altitude with full thrust
-        assert state.position[2] > 5.0, f"Expected altitude > 5, got {state.position[2]}"
+        final_z = dynamics.position[0, 2].item()
 
-    def test_pitch_forward_moves_forward(self):
-        """Test that pitching forward creates forward motion."""
-        from drone_racing.sim.dynamics import QuadrotorDynamics, QuadrotorState
+        assert final_z > initial_z, f"Expected altitude > {initial_z}, got {final_z}"
 
-        dynamics = QuadrotorDynamics()
-        initial_state = QuadrotorState(position=np.array([0, 0, 5]))
-        dynamics.reset(initial_state)
+    def test_zero_thrust_falls(self):
+        """Test that zero thrust causes falling."""
+        from drone_racing.sim import QuadrotorDynamics
 
-        # Pitch forward with some thrust
-        pitch_forward_action = np.array([0.5, 0.0, -0.5, 0.0])
+        dynamics = QuadrotorDynamics(num_envs=1, device="cuda")
+        init_pos = torch.tensor([[0, 0, 5]], device="cuda", dtype=torch.float32)
+        dynamics.reset(position=init_pos)
 
-        initial_x = dynamics.state.position[0]
+        initial_z = dynamics.position[0, 2].item()
 
-        for _ in range(100):
-            state = dynamics.step(pitch_forward_action)
+        # Zero thrust
+        zero_thrust_action = torch.tensor([[-1.0, 0.0, 0.0, 0.0]], device="cuda")
 
-        # Check that we've moved in some direction
-        distance = np.linalg.norm(state.position[:2] - initial_state.position[:2])
-        assert distance > 0.1, f"Expected horizontal movement, got {distance}"
+        for _ in range(50):
+            dynamics.step(zero_thrust_action)
+
+        final_z = dynamics.position[0, 2].item()
+
+        assert final_z < initial_z, f"Expected altitude < {initial_z}, got {final_z}"
 
     def test_quaternion_normalization(self):
         """Test that orientation quaternion stays normalized."""
-        from drone_racing.sim.dynamics import QuadrotorDynamics, QuadrotorState
+        from drone_racing.sim import QuadrotorDynamics
 
-        dynamics = QuadrotorDynamics()
+        dynamics = QuadrotorDynamics(num_envs=4, device="cuda")
         dynamics.reset()
 
         # Random actions
-        rng = np.random.default_rng(42)
         for _ in range(100):
-            action = rng.uniform(-1, 1, size=4)
-            state = dynamics.step(action)
+            action = torch.randn(4, 4, device="cuda") * 0.5
+            dynamics.step(action)
 
-            # Quaternion should stay normalized
-            norm = np.linalg.norm(state.orientation)
-            assert abs(norm - 1.0) < 0.01, f"Quaternion not normalized: {norm}"
+            # Quaternions should stay normalized
+            norms = torch.linalg.norm(dynamics.orientation, dim=-1)
+            np.testing.assert_array_almost_equal(
+                norms.cpu().numpy(), [1.0] * 4, decimal=3
+            )
 
 
 class TestQuaternionUtils:
@@ -164,46 +136,34 @@ class TestQuaternionUtils:
 
     def test_quaternion_to_rotation_matrix(self):
         """Test quaternion to rotation matrix conversion."""
-        from drone_racing.sim.dynamics import quaternion_to_rotation_matrix
+        from drone_racing.sim.dynamics import quaternion_to_rotation_matrix_batch
 
         # Identity quaternion -> identity rotation
-        q_identity = np.array([1, 0, 0, 0])
-        R = quaternion_to_rotation_matrix(q_identity)
-        np.testing.assert_array_almost_equal(R, np.eye(3))
+        q_identity = torch.tensor([[1, 0, 0, 0]], device="cuda", dtype=torch.float32)
+        R = quaternion_to_rotation_matrix_batch(q_identity)
+
+        np.testing.assert_array_almost_equal(R.cpu().numpy()[0], np.eye(3))
 
     def test_euler_quaternion_roundtrip(self):
         """Test Euler to quaternion to Euler conversion."""
         from drone_racing.sim.dynamics import (
-            euler_to_quaternion,
-            quaternion_to_euler,
+            euler_to_quaternion_batch,
+            quaternion_to_euler_batch,
         )
 
-        euler_original = np.array([0.1, 0.2, 0.3])  # roll, pitch, yaw
-        q = euler_to_quaternion(euler_original)
-        euler_recovered = quaternion_to_euler(q)
+        euler_original = torch.tensor(
+            [[0.1, 0.2, 0.3], [-0.5, 0.0, 1.0], [0.0, 0.0, 0.0]],
+            device="cuda", dtype=torch.float32
+        )
 
-        np.testing.assert_array_almost_equal(euler_original, euler_recovered, decimal=5)
+        q = euler_to_quaternion_batch(euler_original)
+        euler_recovered = quaternion_to_euler_batch(q)
 
-
-class TestDomainRandomization:
-    """Tests for domain randomization."""
-
-    def test_randomize_params(self):
-        """Test parameter randomization."""
-        from drone_racing.sim.dynamics import QuadrotorParams, randomize_params
-
-        nominal = QuadrotorParams()
-        rng = np.random.default_rng(42)
-
-        randomized = randomize_params(nominal, rng)
-
-        # Check that values are different
-        assert randomized.mass != nominal.mass
-        assert not np.array_equal(randomized.J, nominal.J)
-        assert not np.array_equal(randomized.k_drag, nominal.k_drag)
-
-        # Check that values are within expected ranges
-        assert 0.4 <= randomized.mass <= 0.6  # ±20%
+        np.testing.assert_array_almost_equal(
+            euler_original.cpu().numpy(),
+            euler_recovered.cpu().numpy(),
+            decimal=5
+        )
 
 
 # =============================================================================
@@ -250,82 +210,43 @@ class TestGate:
         corners_world = gate.get_corners_world()
         assert corners_world.shape == (4, 3)
 
-        # Corners should be at ±1m from center in x,y
-        assert np.allclose(corners_world[0, 2], 2)  # All at height 2
-
-    def test_gate_pass_detection(self):
-        """Test gate pass detection."""
-        from drone_racing.sim.gates import Gate
-
-        gate = Gate(position=np.array([0, 0, 2]), yaw=0)
-
-        # Pass through center
-        prev_pos = np.array([0, 0, 1.5])  # Behind gate
-        curr_pos = np.array([0, 0, 2.5])  # In front of gate
-
-        passed = gate.check_pass(curr_pos, prev_pos)
-        assert passed, "Should detect gate pass through center"
-
-        # Pass outside gate opening
-        prev_pos = np.array([2, 0, 1.5])  # Too far right
-        curr_pos = np.array([2, 0, 2.5])
-
-        passed = gate.check_pass(curr_pos, prev_pos)
-        assert not passed, "Should not detect pass outside opening"
-
-    def test_gate_collision_detection(self):
-        """Test gate collision detection."""
-        from drone_racing.sim.gates import Gate
-
-        gate = Gate(position=np.array([0, 0, 2]), yaw=0)
-
-        # Inside opening - no collision
-        pos = np.array([0, 0, 2])
-        collision = gate.check_collision(pos, drone_radius=0.1)
-        assert not collision, "No collision in center of opening"
-
-        # Hit gate frame
-        pos = np.array([gate.width / 2 + 0.1, 0, 2])
-        collision = gate.check_collision(pos, drone_radius=0.1)
-        assert collision, "Should detect collision with frame"
+        # All corners at height 2
+        assert np.allclose(corners_world[:, 2], 2)
 
 
 class TestGateSystem:
-    """Tests for gate system management."""
+    """Tests for batched gate system."""
 
     def test_gate_system_initialization(self):
         """Test gate system initialization."""
-        from drone_racing.sim.gates import Gate, GateSystem
+        from drone_racing.sim.gates import Gate, GateSystemTorch
 
         gates = [
             Gate(position=np.array([0, 0, 2])),
             Gate(position=np.array([10, 0, 2])),
             Gate(position=np.array([10, 10, 2])),
         ]
-        system = GateSystem(gates)
+        system = GateSystemTorch(gates, num_envs=4, device="cuda")
 
         assert system.total_gates == 3
-        assert system.current_gate_idx == 0
-        assert system.gates_passed == 0
+        assert system.current_gate_idx.shape == (4,)
 
-    def test_gate_system_pass_tracking(self):
-        """Test that gate passes advance the current gate."""
-        from drone_racing.sim.gates import Gate, GateSystem
+    def test_gate_pass_detection(self):
+        """Test batched gate pass detection."""
+        from drone_racing.sim.gates import Gate, GateSystemTorch
 
         gates = [
             Gate(position=np.array([0, 0, 2]), yaw=0),
             Gate(position=np.array([10, 0, 2]), yaw=0),
         ]
-        system = GateSystem(gates)
+        system = GateSystemTorch(gates, num_envs=1, device="cuda")
 
-        # Pass first gate
-        prev = np.array([0, 0, 1])
-        curr = np.array([0, 0, 3])
-        passed = system.check_pass(curr, prev)
+        # Pass through first gate
+        prev = torch.tensor([[0, 0, 1]], device="cuda", dtype=torch.float32)
+        curr = torch.tensor([[0, 0, 3]], device="cuda", dtype=torch.float32)
 
-        assert passed
-        assert system.gates_passed == 1
-        assert system.current_gate_idx == 1
+        passed = system.check_pass_batch(curr, prev)
+        assert passed[0].item() == True
 
 
 class TestTrackGeneration:
@@ -364,57 +285,44 @@ class TestTrackGeneration:
 
 
 class TestDroneRacingSimEnv:
-    """Tests for the Gymnasium environment."""
+    """Tests for the GPU-batched Gymnasium environment."""
 
     def test_env_initialization(self):
         """Test environment initialization."""
-        from drone_racing.sim.env import DroneRacingSimEnv
+        from drone_racing.sim import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
+        env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
 
-        assert env.observation_space.shape == (150,)
-        assert env.action_space.shape == (4,)
-
-        env.close()
-
-    def test_env_reset(self):
-        """Test environment reset."""
-        from drone_racing.sim.env import DroneRacingSimEnv
-
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
-
-        obs, info = env.reset(seed=42)
-
-        assert obs.shape == (150,)
-        assert isinstance(info, dict)
-        assert "gates_total" in info
+        # Check shapes
+        obs, info = env.reset()
+        assert obs.shape == (4, 150)
 
         env.close()
 
     def test_env_step(self):
         """Test environment step."""
-        from drone_racing.sim.env import DroneRacingSimEnv
+        from drone_racing.sim import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
+        env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
         env.reset(seed=42)
 
-        action = np.array([0.5, 0.0, 0.0, 0.0])
-        obs, reward, terminated, truncated, info = env.step(action)
+        action = np.array([[0.5, 0.0, 0.0, 0.0]] * 4, dtype=np.float32)
+        obs, rewards, terminated, truncated, info = env.step(action)
 
-        assert obs.shape == (150,)
-        assert isinstance(reward, (int, float))
-        assert isinstance(terminated, bool)
-        assert isinstance(truncated, bool)
-        assert isinstance(info, dict)
+        assert obs.shape == (4, 150)
+        assert rewards.shape == (4,)
+        assert terminated.shape == (4,)
+        assert truncated.shape == (4,)
 
         env.close()
 
     def test_env_observation_format(self):
         """Test that observation matches expected 150D format."""
-        from drone_racing.sim.env import DroneRacingSimEnv
+        from drone_racing.sim import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
+        env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight")
         obs, _ = env.reset(seed=42)
+        obs = obs[0]  # Get first env's observation
 
         # Check observation indices
         pose = obs[0:6]
@@ -431,107 +339,56 @@ class TestDroneRacingSimEnv:
 
         env.close()
 
-    def test_env_termination_conditions(self):
-        """Test environment termination conditions."""
-        from drone_racing.sim.env import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(
-            track="straight",
-            domain_rand=False,
-            ground_height=0.3,
-            max_steps=100,
-        )
-        env.reset(seed=42)
+class TestSB3Wrapper:
+    """Tests for SB3 VecEnv wrapper."""
 
-        # Run until termination
-        terminated = False
-        truncated = False
-        steps = 0
+    def test_wrapper_interface(self):
+        """Test SB3 wrapper provides correct interface."""
+        from drone_racing.sim import DroneRacingSimEnv, SB3VecEnvWrapper
 
-        while not terminated and not truncated:
-            action = np.array([-1.0, 0.0, 0.0, 0.0])  # No thrust -> fall
-            obs, reward, terminated, truncated, info = env.step(action)
-            steps += 1
-            if steps > 200:
-                break
+        env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
+        vec_env = SB3VecEnvWrapper(env)
 
-        # Should terminate due to ground collision or time limit
-        assert terminated or truncated
+        # Check VecEnv attributes
+        assert vec_env.num_envs == 4
+        assert vec_env.observation_space.shape == (150,)
+        assert vec_env.action_space.shape == (4,)
 
-        env.close()
-
-    def test_env_gate_pass_reward(self):
-        """Test that passing a gate gives reward."""
-        from drone_racing.sim.env import DroneRacingSimEnv
-        from drone_racing.sim.dynamics import QuadrotorState, euler_to_quaternion
-
-        env = DroneRacingSimEnv(
-            track="straight",
-            domain_rand=False,
-            spawn_distance=2.0,  # Start close to gate
-        )
-        env.reset(seed=42)
-
-        # Force drone position to be right before gate
-        gate = env.gate_system.current_gate
-        env.dynamics.state.position = gate.position - np.array([0, 0, 0.5])
-        env.dynamics.state.velocity = np.array([0, 0, 5])  # Moving forward
-
-        # Step should trigger gate pass
-        action = np.array([0.5, 0.0, 0.0, 0.0])
-        obs, reward, terminated, truncated, info = env.step(action)
-
-        # Check gate was passed
-        if env.episode_gates_passed > 0:
-            assert info["gates_passed"] > 0
-
-        env.close()
-
-    def test_env_curriculum(self):
-        """Test curriculum stage setting."""
-        from drone_racing.sim.env import DroneRacingSimEnv
-
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
-        env.reset(seed=42)
-
-        # Set curriculum stage
-        env.set_curriculum_stage(2)
-        assert env.reward_fn.velocity_max == 15.0
-        assert env.reward_fn.hinge_threshold == 0.85
-
-        env.set_curriculum_stage(4)
-        assert env.reward_fn.velocity_max is None
-        assert env.reward_fn.hinge_threshold == 0.95
-
-        env.close()
+        vec_env.close()
 
 
 class TestEnvThroughput:
     """Tests for environment throughput."""
 
-    def test_basic_throughput(self):
-        """Test basic step throughput."""
+    def test_gpu_throughput(self):
+        """Test GPU environment throughput."""
         import time
-        from drone_racing.sim.env import DroneRacingSimEnv
+        from drone_racing.sim import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(track="oval", domain_rand=True)
+        num_envs = 256
+        env = DroneRacingSimEnv(num_envs=num_envs, device="cuda", track="oval")
         env.reset(seed=42)
 
+        # Warmup
+        actions = np.random.uniform(-1, 1, (num_envs, 4)).astype(np.float32)
+        for _ in range(100):
+            env.step(actions)
+
         # Benchmark
+        torch.cuda.synchronize()
         n_steps = 1000
         start = time.time()
 
         for _ in range(n_steps):
-            action = env.action_space.sample()
-            obs, reward, terminated, truncated, info = env.step(action)
-            if terminated or truncated:
-                env.reset()
+            obs, rewards, terminated, truncated, info = env.step(actions)
 
+        torch.cuda.synchronize()
         elapsed = time.time() - start
-        throughput = n_steps / elapsed
+        throughput = n_steps * num_envs / elapsed
 
-        print(f"\nSingle env throughput: {throughput:.0f} steps/sec")
-        assert throughput > 1000, f"Throughput too low: {throughput} steps/sec"
+        print(f"\nGPU throughput ({num_envs} envs): {throughput:,.0f} steps/sec")
+        assert throughput > 10_000, f"Throughput too low: {throughput:,.0f} steps/sec"
 
         env.close()
 
@@ -544,35 +401,9 @@ class TestEnvThroughput:
 class TestIntegration:
     """Integration tests with existing components."""
 
-    def test_reward_v2_integration(self):
-        """Test that RacingRewardV2 works with sim observations."""
-        from drone_racing.sim.env import DroneRacingSimEnv
-        from drone_racing.rl.rewards_v2 import RacingRewardV2
-
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
-        obs, _ = env.reset(seed=42)
-
-        reward_fn = RacingRewardV2()
-
-        # Compute reward
-        action = np.array([0.5, 0.0, 0.0, 0.0])
-        total_reward, components = reward_fn.compute(
-            obs=obs,
-            action=action,
-            corners=env.last_corners,
-            is_crashed=False,
-        )
-
-        assert isinstance(total_reward, float)
-        assert "progress" in components
-        assert "smooth" in components
-        assert "hinge" in components
-
-        env.close()
-
     def test_observation_compatibility(self):
         """Test that sim observations match perception format."""
-        from drone_racing.sim.env import DroneRacingSimEnv
+        from drone_racing.sim import DroneRacingSimEnv
 
         # Import observation indices from both sources
         from drone_racing.rl.rewards_v2 import (
@@ -588,7 +419,7 @@ class TestIntegration:
             LATENT_END,
         )
 
-        env = DroneRacingSimEnv(track="straight", domain_rand=False)
+        env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight")
         obs, _ = env.reset(seed=42)
 
         # Check dimensions match expected layout

@@ -1,15 +1,20 @@
 """
-Gate system for drone racing simulation.
+Gate system for GPU-accelerated drone racing simulation.
 
 Handles gate geometry, pass detection, and collision detection.
+Includes both the Gate data class and batched GateSystemTorch.
 """
 
 from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
+import torch
 
-from .dynamics import quaternion_to_rotation_matrix, euler_to_quaternion
+
+# =============================================================================
+# Gate Data Class
+# =============================================================================
 
 
 @dataclass
@@ -43,9 +48,9 @@ class Gate:
         # For yaw=0: gate faces +Y (north), gate-up = +Z (world up)
         self.rotation = np.array(
             [
-                [c, 0, -s],  # Gate X → horizontal, rotated
-                [s, 0, c],   # Gate Z (forward) → horizontal, rotated
-                [0, 1, 0],   # Gate Y (up) → world Z
+                [c, 0, -s],  # Gate X -> horizontal, rotated
+                [s, 0, c],   # Gate Z (forward) -> horizontal, rotated
+                [0, 1, 0],   # Gate Y (up) -> world Z
             ]
         )
 
@@ -177,106 +182,11 @@ class Gate:
         return float(pos_gate[2])
 
 
-class GateSystem:
-    """
-    Manages multiple gates in a racing track.
-
-    Tracks current target gate, pass detection, and collisions.
-    """
-
-    def __init__(self, gates: list[Gate]):
-        """
-        Initialize gate system.
-
-        Args:
-            gates: List of gates in order
-        """
-        self.gates = gates
-        self.current_gate_idx = 0
-        self.gates_passed = 0
-        self.total_gates = len(gates)
-
-    def reset(self):
-        """Reset gate tracking."""
-        self.current_gate_idx = 0
-        self.gates_passed = 0
-
-    @property
-    def current_gate(self) -> Gate:
-        """Get current target gate."""
-        return self.gates[self.current_gate_idx]
-
-    @property
-    def next_gate(self) -> Optional[Gate]:
-        """Get next gate after current, or None if on last gate."""
-        next_idx = (self.current_gate_idx + 1) % self.total_gates
-        return self.gates[next_idx]
-
-    def check_pass(self, current_pos: np.ndarray, prev_pos: np.ndarray) -> bool:
-        """
-        Check if drone passed through current target gate.
-
-        Args:
-            current_pos: Current drone position
-            prev_pos: Previous drone position
-
-        Returns:
-            True if gate was passed
-        """
-        if self.current_gate.check_pass(current_pos, prev_pos):
-            self.gates_passed += 1
-            self.current_gate_idx = (self.current_gate_idx + 1) % self.total_gates
-            return True
-        return False
-
-    def check_any_collision(
-        self, pos: np.ndarray, drone_radius: float = 0.15
-    ) -> bool:
-        """Check collision with any gate."""
-        for gate in self.gates:
-            if gate.check_collision(pos, drone_radius):
-                return True
-        return False
-
-    def get_relative_pose(
-        self, drone_pos: np.ndarray, drone_orientation: np.ndarray
-    ) -> np.ndarray:
-        """
-        Get pose of current gate relative to drone.
-
-        Returns:
-            pose: [6] array (tx, ty, tz, rx, ry, rz)
-                  Translation and rotation from drone to gate
-        """
-        gate = self.current_gate
-
-        # Get drone rotation matrix
-        R_drone = quaternion_to_rotation_matrix(drone_orientation)
-
-        # Translation: gate position in drone frame
-        delta_world = gate.position - drone_pos
-        translation = R_drone.T @ delta_world
-
-        # Rotation: gate orientation relative to drone
-        # Gate only has yaw, extract relative angles
-        gate_quat = euler_to_quaternion(np.array([0, 0, gate.yaw]))
-        R_gate = quaternion_to_rotation_matrix(gate_quat)
-        R_relative = R_drone.T @ R_gate
-
-        # Extract Euler angles from relative rotation
-        # Simplified: just compute relative yaw for now
-        rx = np.arctan2(R_relative[2, 1], R_relative[2, 2])
-        ry = np.arcsin(-np.clip(R_relative[2, 0], -1, 1))
-        rz = np.arctan2(R_relative[1, 0], R_relative[0, 0])
-
-        return np.array([*translation, rx, ry, rz])
-
-    def distance_to_current_gate(self, pos: np.ndarray) -> float:
-        """Get distance to current target gate center."""
-        return self.current_gate.distance_to_center(pos)
+# =============================================================================
+# Track Generation Functions
+# =============================================================================
 
 
-# Predefined tracks
 def create_oval_track(
     radius: float = 10.0, height: float = 2.3, num_gates: int = 4
 ) -> list[Gate]:
@@ -407,3 +317,283 @@ def create_snake_track(height: float = 2.3) -> list[Gate]:
         Gate(position=np.array([0, 8, height + 0.5]), yaw=np.pi / 4),
     ]
     return gates
+
+
+# =============================================================================
+# Batched Gate System (GPU)
+# =============================================================================
+
+
+class GateSystemTorch:
+    """
+    Batched gate system for GPU-accelerated simulation.
+
+    All envs share the same track geometry but have independent
+    gate progress tracking.
+    """
+
+    def __init__(
+        self,
+        gates: list[Gate],
+        num_envs: int = 256,
+        device: str = "cuda",
+    ):
+        """Initialize batched gate system.
+
+        Args:
+            gates: List of Gate objects defining the track
+            num_envs: Number of parallel environments
+            device: Device for tensors
+        """
+        self.num_envs = num_envs
+        self.device = torch.device(device)
+        self.total_gates = len(gates)
+        self.gates = gates  # Keep original gates for geometry access
+
+        # Pre-compute gate geometry tensors (shared across all envs)
+        self._build_gate_tensors(gates)
+
+        # Per-env tracking [batch]
+        self.current_gate_idx = torch.zeros(num_envs, dtype=torch.long, device=self.device)
+        self.gates_passed = torch.zeros(num_envs, dtype=torch.long, device=self.device)
+
+    def _build_gate_tensors(self, gates: list[Gate]):
+        """Pre-compute gate geometry as GPU tensors."""
+        n = len(gates)
+
+        # Gate positions [num_gates, 3]
+        positions_np = np.array([g.position for g in gates], dtype=np.float32)
+        self.gate_positions = torch.tensor(
+            positions_np,
+            device=self.device,
+            dtype=torch.float32,
+        )
+
+        # Gate rotation matrices [num_gates, 3, 3]
+        rotations_np = np.stack([g.rotation for g in gates]).astype(np.float32)
+        self.gate_rotations = torch.tensor(
+            rotations_np,
+            device=self.device,
+            dtype=torch.float32,
+        )
+
+        # Gate dimensions (assume same for all gates)
+        self.gate_width = gates[0].width
+        self.gate_height = gates[0].height
+        self.gate_thickness = gates[0].thickness
+        self.gate_frame_width = gates[0].frame_width
+
+        # Forward vectors [num_gates, 3]
+        # Gate forward is local Z, transform to world frame: R @ [0, 0, 1]
+        forward_local = torch.tensor([0., 0., 1.], device=self.device, dtype=torch.float32)
+        self.gate_forwards = torch.einsum('nij,j->ni', self.gate_rotations, forward_local)
+
+    def reset(self, env_ids: Optional[torch.Tensor] = None):
+        """Reset gate tracking for specified environments.
+
+        Args:
+            env_ids: [N] indices of envs to reset, or None for all
+        """
+        if env_ids is None:
+            self.current_gate_idx.zero_()
+            self.gates_passed.zero_()
+        else:
+            self.current_gate_idx[env_ids] = 0
+            self.gates_passed[env_ids] = 0
+
+    def world_to_gate_batch(
+        self,
+        pos: torch.Tensor,
+        gate_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        """Transform positions from world frame to gate frame.
+
+        Args:
+            pos: [batch, 3] world positions
+            gate_idx: [batch] gate indices
+
+        Returns:
+            [batch, 3] positions in gate frame
+        """
+        # Get gate positions and rotations for each env
+        gate_pos = self.gate_positions[gate_idx]  # [batch, 3]
+        gate_rot = self.gate_rotations[gate_idx]  # [batch, 3, 3]
+
+        # Transform: R.T @ (pos - gate_pos)
+        delta = pos - gate_pos
+        pos_gate = torch.einsum('bij,bj->bi', gate_rot.transpose(-1, -2), delta)
+
+        return pos_gate
+
+    def check_pass_batch(
+        self,
+        current_pos: torch.Tensor,
+        prev_pos: torch.Tensor,
+    ) -> torch.Tensor:
+        """Check if drones passed through their current target gate.
+
+        Args:
+            current_pos: [batch, 3] current positions
+            prev_pos: [batch, 3] previous positions
+
+        Returns:
+            [batch] bool tensor indicating gate passes
+        """
+        # Transform to gate frame
+        pos_gate = self.world_to_gate_batch(current_pos, self.current_gate_idx)
+        prev_gate = self.world_to_gate_batch(prev_pos, self.current_gate_idx)
+
+        # Check if crossed gate plane (z sign change from negative to positive)
+        crossed = (prev_gate[:, 2] < 0) & (pos_gate[:, 2] >= 0)
+
+        # Interpolate to find crossing point
+        dz = pos_gate[:, 2] - prev_gate[:, 2]
+        # Avoid division by zero
+        t = torch.where(
+            torch.abs(dz) > 1e-8,
+            -prev_gate[:, 2] / dz,
+            torch.zeros_like(dz),
+        )
+        crossing_point = prev_gate + t.unsqueeze(-1) * (pos_gate - prev_gate)
+
+        # Check if within opening
+        within_x = torch.abs(crossing_point[:, 0]) < self.gate_width / 2
+        within_y = torch.abs(crossing_point[:, 1]) < self.gate_height / 2
+
+        passed = crossed & within_x & within_y
+
+        # Update gate indices for passed envs
+        passed_envs = passed.nonzero(as_tuple=True)[0]
+        if len(passed_envs) > 0:
+            self.gates_passed[passed_envs] += 1
+            self.current_gate_idx[passed_envs] = (
+                self.current_gate_idx[passed_envs] + 1
+            ) % self.total_gates
+
+        return passed
+
+    def check_collision_batch(
+        self,
+        pos: torch.Tensor,
+        drone_radius: float = 0.15,
+    ) -> torch.Tensor:
+        """Check collision with any gate.
+
+        Args:
+            pos: [batch, 3] drone positions
+            drone_radius: Collision radius of drone
+
+        Returns:
+            [batch] bool tensor indicating collisions
+        """
+        # Check collision with all gates (vectorized)
+        batch_size = pos.shape[0]
+        collision = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
+
+        for gate_idx in range(self.total_gates):
+            # Get gate geometry
+            gate_pos = self.gate_positions[gate_idx]  # [3]
+            gate_rot = self.gate_rotations[gate_idx]  # [3, 3]
+
+            # Transform all positions to this gate's frame
+            delta = pos - gate_pos.unsqueeze(0)
+            pos_gate = torch.einsum('ij,bj->bi', gate_rot.T, delta)
+
+            # Check if in collision zone (near gate plane)
+            in_z_range = torch.abs(pos_gate[:, 2]) < (self.gate_thickness / 2 + drone_radius)
+
+            # Check if outside inner opening but inside outer boundary
+            hw = self.gate_width / 2
+            hh = self.gate_height / 2
+            outer_hw = hw + self.gate_frame_width + drone_radius
+            outer_hh = hh + self.gate_frame_width + drone_radius
+
+            abs_x = torch.abs(pos_gate[:, 0])
+            abs_y = torch.abs(pos_gate[:, 1])
+
+            in_x_frame = (abs_x > hw - drone_radius) & (abs_x < outer_hw)
+            in_y_frame = (abs_y > hh - drone_radius) & (abs_y < outer_hh)
+            in_x_bounds = abs_x < outer_hw
+            in_y_bounds = abs_y < outer_hh
+
+            # Collision with vertical bars
+            vert_collision = in_z_range & in_x_frame & in_y_bounds
+
+            # Collision with horizontal bars
+            horiz_collision = in_z_range & in_y_frame & in_x_bounds
+
+            collision = collision | vert_collision | horiz_collision
+
+        return collision
+
+    def get_current_gate_positions(self) -> torch.Tensor:
+        """Get positions of current target gates for all envs.
+
+        Returns:
+            [batch, 3] gate positions
+        """
+        return self.gate_positions[self.current_gate_idx]
+
+    def get_current_gate_forwards(self) -> torch.Tensor:
+        """Get forward vectors of current target gates.
+
+        Returns:
+            [batch, 3] forward unit vectors
+        """
+        return self.gate_forwards[self.current_gate_idx]
+
+    def get_relative_pose_batch(
+        self,
+        drone_pos: torch.Tensor,
+        drone_orientation: torch.Tensor,
+    ) -> torch.Tensor:
+        """Get pose of current gate relative to each drone.
+
+        Args:
+            drone_pos: [batch, 3] drone positions
+            drone_orientation: [batch, 4] drone orientations (quaternion)
+
+        Returns:
+            [batch, 6] relative pose (tx, ty, tz, rx, ry, rz)
+        """
+        from .dynamics import quaternion_to_rotation_matrix_batch
+
+        # Get current gate positions [batch, 3]
+        gate_pos = self.gate_positions[self.current_gate_idx]
+
+        # Get drone rotation matrices [batch, 3, 3]
+        R_drone = quaternion_to_rotation_matrix_batch(drone_orientation)
+
+        # Translation: gate position in drone frame
+        delta_world = gate_pos - drone_pos
+        translation = torch.einsum('bij,bj->bi', R_drone.transpose(-1, -2), delta_world)
+
+        # Get gate rotation matrices [batch, 3, 3]
+        R_gate = self.gate_rotations[self.current_gate_idx]
+
+        # Relative rotation: R_drone.T @ R_gate
+        R_relative = torch.einsum('bij,bjk->bik', R_drone.transpose(-1, -2), R_gate)
+
+        # Extract Euler angles from relative rotation
+        # rx = atan2(R[2,1], R[2,2])
+        # ry = asin(-clip(R[2,0], -1, 1))
+        # rz = atan2(R[1,0], R[0,0])
+        rx = torch.atan2(R_relative[:, 2, 1], R_relative[:, 2, 2])
+        ry = torch.asin(torch.clamp(-R_relative[:, 2, 0], -1.0, 1.0))
+        rz = torch.atan2(R_relative[:, 1, 0], R_relative[:, 0, 0])
+
+        rotation = torch.stack([rx, ry, rz], dim=-1)
+
+        return torch.cat([translation, rotation], dim=-1)
+
+    def distance_to_current_gate(self, pos: torch.Tensor) -> torch.Tensor:
+        """Get distance to current target gate for each env.
+
+        Args:
+            pos: [batch, 3] drone positions
+
+        Returns:
+            [batch] distances
+        """
+        gate_pos = self.gate_positions[self.current_gate_idx]
+        return torch.norm(pos - gate_pos, dim=-1)

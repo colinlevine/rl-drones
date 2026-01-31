@@ -5,13 +5,34 @@ For debugging and visualization only - not for perception training.
 Uses matplotlib for 3D view and OpenCV for POV camera view.
 """
 
+from dataclasses import dataclass, field
 from typing import Optional
 
 import cv2
 import numpy as np
 
-from .dynamics import QuadrotorState, quaternion_to_rotation_matrix
 from .gates import Gate
+
+
+@dataclass
+class QuadrotorState:
+    """Simple state container for renderer compatibility."""
+    position: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    orientation: np.ndarray = field(default_factory=lambda: np.array([1.0, 0.0, 0.0, 0.0]))
+    angular_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
+
+
+def quaternion_to_rotation_matrix(q: np.ndarray) -> np.ndarray:
+    """Convert quaternion (w, x, y, z) to rotation matrix."""
+    q = q / np.linalg.norm(q)
+    w, x, y, z = q
+
+    return np.array([
+        [1 - 2*y*y - 2*z*z,     2*x*y - 2*z*w,     2*x*z + 2*y*w],
+        [    2*x*y + 2*z*w, 1 - 2*x*x - 2*z*z,     2*y*z - 2*x*w],
+        [    2*x*z - 2*y*w,     2*y*z + 2*x*w, 1 - 2*x*x - 2*y*y],
+    ])
 
 
 class DroneRacingSimRenderer:

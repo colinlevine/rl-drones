@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Training script for MonoRace-style drone racing simulator.
 
-Trains a PPO agent in the high-throughput physics-based simulator.
+Trains a PPO agent in the high-throughput GPU-batched physics simulator.
 No external dependencies (DCL, gamepad, etc.) required.
 
 Features:
-    - 25,000+ environment steps/second with vectorized envs
-    - Domain randomization for sim-to-real transfer
+    - ~50k steps/sec PPO training with 8192 envs (1B steps in ~5.5 hours)
+    - Environment stepping: ~700k steps/sec
     - BC warm-start from behavioral cloning policy
     - Curriculum learning with automatic stage advancement
     - Same 150D observation space as real perception pipeline
 
 Usage:
-    python scripts/train_rl_sim.py
-    python scripts/train_rl_sim.py --timesteps 10000000 --n-envs 16
-    python scripts/train_rl_sim.py --track random --domain-rand
+    python scripts/train_rl_sim.py                      # 1B steps, 8192 envs (~5.5 hrs)
+    python scripts/train_rl_sim.py --timesteps 100000000  # 100M steps (~33 min)
+    python scripts/train_rl_sim.py --cpu --n-envs 8     # CPU fallback
 """
 
 from __future__ import annotations
@@ -209,7 +209,7 @@ class SimCurriculumCallback:
                     if "episode" in info:
                         ep_info = info["episode"]
                         self._episode_gates.append(ep_info.get("gates_passed", 0))
-                        self._episode_rewards.append(ep_info.get("total_reward", 0))
+                        self._episode_rewards.append(ep_info.get("r", 0))
 
                 # Periodic evaluation
                 if self.num_timesteps - self._last_eval >= self.eval_freq:
@@ -364,7 +364,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--timesteps",
         type=int,
-        default=10_000_000,
+        default=1_000_000_000,
         help="Total training timesteps",
     )
     parser.add_argument(
@@ -378,8 +378,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--n-envs",
         type=int,
-        default=8,
-        help="Number of parallel environments",
+        default=8192,
+        help="Number of parallel environments (GPU batch size). RTX 4070 sweet spot: 8192-16384",
+    )
+    parser.add_argument(
+        "--cpu",
+        action="store_true",
+        help="Use CPU environments with SubprocVecEnv (slower, for debugging)",
+    )
+    parser.add_argument(
+        "--monitor-env",
+        action="store_true",
+        help="Render env 0 for visual monitoring (3D + POV view)",
     )
     parser.add_argument(
         "--track",
@@ -446,14 +456,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--n-steps",
         type=int,
-        default=2048,
-        help="Steps per rollout buffer update",
+        default=128,
+        help="Steps per rollout buffer update (128 * 8192 envs = ~1M samples)",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=64,
-        help="Minibatch size",
+        default=8192,
+        help="Minibatch size (8192 with 1M rollout = ~1.3k gradient steps/update)",
     )
     parser.add_argument(
         "--n-epochs",
@@ -522,11 +532,11 @@ def parse_args() -> argparse.Namespace:
         help="Random seed",
     )
 
-    # Rendering
+    # Benchmark
     parser.add_argument(
-        "--render",
+        "--benchmark",
         action="store_true",
-        help="Enable rendering (all envs in 2xN grid)",
+        help="Run throughput benchmark before training",
     )
 
     return parser.parse_args()
@@ -554,6 +564,37 @@ def make_env(env_id: int, args: argparse.Namespace, render_mode: str | None = No
     return _init
 
 
+class MonitorEnvCallback:
+    """Callback to render env 0 during training."""
+
+    def __new__(cls, *args, **kwargs):
+        from stable_baselines3.common.callbacks import BaseCallback
+        import cv2
+
+        class _MonitorEnvCallback(BaseCallback):
+            def __init__(self, gpu_env, render_freq: int = 1, verbose: int = 0):
+                super().__init__(verbose)
+                self.gpu_env = gpu_env
+                self.render_freq = render_freq
+                self._window_created = False
+
+            def _on_step(self) -> bool:
+                if self.n_calls % self.render_freq == 0:
+                    frame = self.gpu_env.render_monitor()
+                    if frame is not None:
+                        cv2.imshow("Monitor Env 0", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+                        cv2.waitKey(1)
+                        self._window_created = True
+                return True
+
+            def _on_training_end(self) -> None:
+                if self._window_created:
+                    import cv2
+                    cv2.destroyAllWindows()
+
+        return _MonitorEnvCallback(*args, **kwargs)
+
+
 def main() -> int:
     """Main training entry point."""
     args = parse_args()
@@ -576,26 +617,59 @@ def main() -> int:
         )
         return 1
 
-    # Create vectorized environments
-    # Keep all envs even when rendering (grid display in callback)
     n_envs = args.n_envs
-    render_mode = "rgb_array" if args.render else None
+    use_gpu = not args.cpu and args.device == "cuda"
 
     logger.info(f"Creating {n_envs} parallel environments...")
     logger.info(f"  Track: {args.track}")
     logger.info(f"  Domain randomization: {args.domain_rand}")
     logger.info(f"  Max episode steps: {args.max_episode_steps}")
-    if args.render:
-        logger.info(f"  Render mode: {render_mode} (all {n_envs} envs in grid)")
+    logger.info(f"  Backend: {'GPU (batched)' if use_gpu else 'CPU (SubprocVecEnv)'}")
 
-    env_fns = [make_env(i, args, render_mode=render_mode) for i in range(n_envs)]
+    # Store GPU env reference for monitor callback
+    gpu_env = None
 
-    if n_envs == 1:
-        # Single env
-        env = DummyVecEnv(env_fns)
+    if use_gpu:
+        # GPU-batched environment (default, much faster)
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                logger.warning("CUDA not available, falling back to CPU")
+                use_gpu = False
+        except ImportError:
+            logger.warning("PyTorch not available, falling back to CPU")
+            use_gpu = False
+
+    if use_gpu:
+        from drone_racing.sim.env import DroneRacingSimEnvTorch, SB3VecEnvWrapper
+
+        gpu_env = DroneRacingSimEnvTorch(
+            num_envs=n_envs,
+            device="cuda",
+            track=args.track,
+            random_track_gates=args.random_track_gates,
+            domain_rand=args.domain_rand,
+            max_steps=args.max_episode_steps,
+            obs_noise_pose=args.obs_noise_pose,
+            obs_noise_velocity=args.obs_noise_velocity,
+            seed=args.seed,
+        )
+
+        # Enable monitor if requested
+        if args.monitor_env:
+            gpu_env.enable_monitor_env(env_idx=0)
+            logger.info("  Monitor: env 0 rendering enabled")
+
+        # Wrap for SB3 compatibility
+        env = SB3VecEnvWrapper(gpu_env)
     else:
-        # Parallel environments for throughput (even when rendering)
-        env = SubprocVecEnv(env_fns)
+        # CPU fallback with SubprocVecEnv
+        env_fns = [make_env(i, args, render_mode=None) for i in range(n_envs)]
+
+        if n_envs == 1:
+            env = DummyVecEnv(env_fns)
+        else:
+            env = SubprocVecEnv(env_fns)
 
     # Import mHC policy
     from drone_racing.rl import mHCActorCriticPolicy
@@ -639,13 +713,57 @@ def main() -> int:
         # Load BC weights for warm-start
         load_bc_weights_into_ppo(model, BC_CHECKPOINT, logger)
 
-    # Setup callbacks
-    checkpoint_callback = CheckpointCallback(
+    # Setup callbacks with checkpoint cleanup (keep last 10)
+    def cleanup_old_checkpoints(save_path: str, prefix: str, keep_last: int = 10):
+        """Remove old checkpoints, keeping only the most recent ones."""
+        import glob
+        checkpoints = sorted(
+            glob.glob(f"{save_path}/{prefix}_*_steps.zip"),
+            key=lambda x: int(x.split("_")[-2])  # Extract step number
+        )
+        if len(checkpoints) > keep_last:
+            for old_ckpt in checkpoints[:-keep_last]:
+                try:
+                    Path(old_ckpt).unlink()
+                except OSError:
+                    pass
+
+    class CleanupCheckpointCallback(CheckpointCallback):
+        """CheckpointCallback that keeps only the last N checkpoints + saves best."""
+        def __init__(self, *args, keep_last: int = 10, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.keep_last = keep_last
+            self.best_mean_reward = -float("inf")
+            self._episode_rewards: list[float] = []
+
+        def _on_step(self) -> bool:
+            # Track episode rewards
+            infos = self.locals.get("infos", [])
+            for info in infos:
+                if "episode" in info:
+                    self._episode_rewards.append(info["episode"].get("r", 0))
+
+            result = super()._on_step()
+            if self.n_calls % self.save_freq == 0:
+                cleanup_old_checkpoints(self.save_path, self.name_prefix, self.keep_last)
+                # Check if this is best so far
+                if len(self._episode_rewards) >= 100:
+                    mean_reward = np.mean(self._episode_rewards[-100:])
+                    if mean_reward > self.best_mean_reward:
+                        self.best_mean_reward = mean_reward
+                        best_path = Path(self.save_path) / "ppo_sim_best.zip"
+                        self.model.save(best_path)
+                        if self.verbose > 0:
+                            logger.info(f"New best model! Mean reward: {mean_reward:.1f} -> {best_path}")
+            return result
+
+    checkpoint_callback = CleanupCheckpointCallback(
         save_freq=args.save_interval // n_envs,  # Adjust for vec env
         save_path="checkpoints/sim_rl",
         name_prefix="ppo_sim",
         save_replay_buffer=False,
         save_vecnormalize=False,
+        keep_last=10,
     )
 
     time_callback = SimTimeTrackingCallback(
@@ -662,71 +780,98 @@ def main() -> int:
     )
 
     callback_list = [checkpoint_callback, time_callback, curriculum_callback]
-    if args.render:
-        callback_list.append(RenderCallback(render_freq=1))
+    if args.monitor_env and gpu_env is not None:
+        callback_list.append(MonitorEnvCallback(gpu_env, render_freq=1))
     callbacks = CallbackList(callback_list)
 
     # Ensure directories exist
     Path("checkpoints/sim_rl").mkdir(parents=True, exist_ok=True)
     Path("logs/sim_rl_tensorboard").mkdir(parents=True, exist_ok=True)
 
-    # Benchmark throughput (skip when rendering - matplotlib is slow)
-    if args.render:
-        logger.info("Skipping benchmark (rendering enabled)")
-        throughput = None
-
-        # Show initial position for 5 seconds before training starts
-        import cv2
-        logger.info("Showing initial spawn position for 5 seconds...")
-        obs = env.reset()
-        # Call render directly on each env (no stepping needed)
-        frames = env.env_method('render')
-        frames = [f for f in frames if f is not None]
-        if frames:
-            # Make grid (same as RenderCallback)
-            n = len(frames)
-            cols = (n + 1) // 2
-            rows = 2 if n > 1 else 1
-            h, w = frames[0].shape[:2]
-            target_h, target_w = h * 2 // 5, w * 2 // 5  # 40% of original
-            resized = [cv2.resize(f, (target_w, target_h)) for f in frames]
-            while len(resized) < rows * cols:
-                resized.append(np.zeros((target_h, target_w, 3), dtype=np.uint8))
-            grid_rows = []
-            for r in range(rows):
-                row_frames = resized[r * cols : (r + 1) * cols]
-                grid_rows.append(np.hstack(row_frames))
-            grid = np.vstack(grid_rows)
-            cv2.imshow("Initial Position (5s)", cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
-            cv2.waitKey(5000)
-            cv2.destroyWindow("Initial Position (5s)")
-        # Reset again for clean start
-        env.reset()
-    else:
+    # Optional throughput benchmark
+    throughput = None
+    if args.benchmark:
         logger.info("Benchmarking environment throughput...")
         obs = env.reset()
+
+        # Warmup for GPU
+        if use_gpu:
+            import torch
+            actions = np.random.uniform(-1, 1, (n_envs, 4)).astype(np.float32)
+            for _ in range(100):
+                env.step(actions)
+            torch.cuda.synchronize()
+
         start = time.time()
-        for _ in range(1000):
-            # VecEnv expects [n_envs, action_dim] shape
-            actions = np.array([env.action_space.sample() for _ in range(n_envs)])
+        n_bench_steps = 1000
+        for _ in range(n_bench_steps):
+            actions = np.random.uniform(-1, 1, (n_envs, 4)).astype(np.float32)
             obs, reward, done, info = env.step(actions)
+
+        if use_gpu:
+            import torch
+            torch.cuda.synchronize()
+
         elapsed = time.time() - start
-        throughput = 1000 * n_envs / elapsed
+        throughput = n_bench_steps * n_envs / elapsed
         logger.info(f"  Throughput: {throughput:,.0f} steps/second")
 
     # Start training
     logger.info("=" * 60)
-    logger.info(f"Starting training for {args.timesteps:,} timesteps...")
+
+    starting_timesteps = model.num_timesteps if args.resume else 0
+    if args.resume:
+        remaining = args.timesteps - starting_timesteps
+        logger.info(f"Resuming from {starting_timesteps:,} / {args.timesteps:,} timesteps...")
+        logger.info(f"Remaining: {remaining:,} timesteps")
+    else:
+        logger.info(f"Starting training for {args.timesteps:,} timesteps...")
+
     if throughput:
-        logger.info(f"  Expected time at {throughput:,.0f} steps/sec: {args.timesteps / throughput / 3600:.1f} hours")
+        logger.info(f"  Env stepping at {throughput:,.0f} steps/sec (PPO training will be slower)")
     logger.info("=" * 60)
+
+    # Custom progress bar that handles resume correctly
+    from tqdm import tqdm
+    pbar = tqdm(
+        initial=starting_timesteps,
+        total=args.timesteps,
+        unit=" steps",
+        unit_scale=False,
+        desc="Training",
+        bar_format="{percentage:3.0f}% |{bar}| {n:,}/{total:,} [{elapsed}<{remaining}, {rate_fmt}]",
+    )
+    last_timesteps = starting_timesteps
+
+    class ProgressBarCallback:
+        def __new__(cls, pbar, *args, **kwargs):
+            from stable_baselines3.common.callbacks import BaseCallback
+
+            class _ProgressBarCallback(BaseCallback):
+                def __init__(self, pbar):
+                    super().__init__()
+                    self.pbar = pbar
+                    self.last_timesteps = pbar.n
+
+                def _on_step(self) -> bool:
+                    self.pbar.update(self.num_timesteps - self.last_timesteps)
+                    self.last_timesteps = self.num_timesteps
+                    return True
+
+                def _on_training_end(self):
+                    self.pbar.close()
+
+            return _ProgressBarCallback(pbar)
+
+    callback_list.append(ProgressBarCallback(pbar))
+    callbacks = CallbackList(callback_list)
 
     try:
         model.learn(
             total_timesteps=args.timesteps,
             callback=callbacks,
             log_interval=args.log_interval,
-            progress_bar=True,
+            progress_bar=False,  # Use our custom progress bar
             reset_num_timesteps=not args.resume,
         )
 

@@ -1,40 +1,31 @@
 """
-Gymnasium environment for drone racing simulation.
+GPU-batched Gymnasium environment for drone racing simulation.
 
-High-throughput physics-based simulation matching the 150D observation format
-used by PerceptionObsBuilderV2 and mHC policy.
+Provides VectorEnv-compatible interface with all physics computed on GPU.
 """
 
 from typing import Any, Optional
 
 import gymnasium as gym
 import numpy as np
-from gymnasium import spaces
+import torch
+from stable_baselines3.common.vec_env import VecEnv
 
 from .dynamics import (
-    QuadrotorDynamics,
-    QuadrotorParams,
-    QuadrotorState,
-    quaternion_to_euler,
-    quaternion_to_rotation_matrix,
-    randomize_params,
+    QuadrotorDynamicsTorch,
+    QuadrotorParamsTorch,
+    quaternion_to_euler_batch,
+    quaternion_to_rotation_matrix_batch,
+    euler_to_quaternion_batch,
 )
 from .gates import (
     Gate,
-    GateSystem,
+    GateSystemTorch,
     create_oval_track,
     create_random_track,
     create_snake_track,
     create_straight_track,
 )
-
-# Import existing reward function
-import sys
-import os
-
-# Add parent directory to path if needed
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from rl.rewards_v2 import RacingRewardV2
 
 # Observation dimensions (must match perception_v2.py)
 POSE_DIM = 6
@@ -44,69 +35,57 @@ VELOCITY_DIM = 6
 LATENT_DIM = 128
 HYBRID_STATE_DIM = 150
 
-# Observation indices
-POSE_START = 0
-POSE_END = 6
-COVARIANCE_START = 6
-COVARIANCE_END = 12
-CORNER_CONF_START = 12
-CORNER_CONF_END = 16
-VELOCITY_START = 16
-VELOCITY_END = 22
-LATENT_START = 22
-LATENT_END = 150
 
-
-class DroneRacingSimEnv(gym.Env):
+class DroneRacingSimEnvTorch:
     """
-    MonoRace-style drone racing simulator.
+    GPU-batched drone racing environment.
 
-    Observation: 150D hybrid state matching PerceptionObsBuilderV2:
-        [pose(6) | covariance(6) | corner_conf(4) | velocity(6) | latent(128)]
+    All physics computed on GPU, returns numpy arrays for SB3 compatibility.
 
-    Action: 4D continuous [-1, 1]:
-        [thrust, yaw, pitch, roll]
-
-    Physics runs at 100Hz, control at 50Hz.
+    Implements the gymnasium VectorEnv-like interface:
+    - step(actions) -> obs, rewards, terminateds, truncateds, infos
+    - reset() -> obs, infos
     """
-
-    metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 50}
 
     def __init__(
         self,
-        render_mode: Optional[str] = None,
+        num_envs: int = 256,
+        device: str = "cuda",
         # Track configuration
-        track: str = "snake",  # snake, oval, figure8, split_s, random, straight
+        track: str = "snake",
         random_track_gates: int = 5,
-        # Domain randomization
-        domain_rand: bool = True,
+        # Domain randomization (not implemented for GPU version yet)
+        domain_rand: bool = False,
         # Physics settings
-        physics_dt: float = 0.01,  # 100 Hz
-        control_dt: float = 0.02,  # 50 Hz
+        physics_dt: float = 0.01,
+        control_dt: float = 0.02,
         # Episode settings
-        max_steps: int = 2000,  # 40 seconds at 50Hz
+        max_steps: int = 2000,
         # Spawn settings
-        spawn_noise_pos: float = 1.0,  # Position noise [m]
-        spawn_noise_yaw: float = 0.3,  # Yaw noise [rad]
-        spawn_distance: float = 3.46,  # Start distance from first gate
-        # Observation noise (for sim-to-real robustness)
+        spawn_noise_pos: float = 1.0,
+        spawn_noise_yaw: float = 0.3,
+        spawn_distance: float = 3.46,
+        # Observation noise
         obs_noise_pose: float = 0.05,
         obs_noise_velocity: float = 0.1,
-        obs_noise_dropout: float = 0.05,  # Probability of confidence dropout
         # Camera simulation
-        camera_fov: float = 150.0,  # Field of view [degrees] - wide angle FPV
-        camera_tilt: float = -30.0,  # Up-tilt angle [degrees] - typical FPV racing
+        camera_fov: float = 150.0,
+        camera_tilt: float = -30.0,
         # Collision settings
         drone_radius: float = 0.15,
-        ground_height: float = 0.3,  # Min altitude before crash
-        ceiling_height: float = 10.0,  # Max altitude
-        arena_radius: float = 50.0,  # Arena boundary
+        ground_height: float = 0.3,
+        ceiling_height: float = 10.0,
+        arena_radius: float = 50.0,
+        # Reward settings
+        gate_reward: float = 20.0,
+        crash_penalty: float = -100.0,
+        progress_scale: float = 1.0,
+        smooth_lambda: float = 0.1,
         # Random seed
         seed: Optional[int] = None,
     ):
-        super().__init__()
-
-        self.render_mode = render_mode
+        self.num_envs = num_envs
+        self.device = torch.device(device)
         self.track_type = track
         self.random_track_gates = random_track_gates
         self.domain_rand = domain_rand
@@ -122,7 +101,6 @@ class DroneRacingSimEnv(gym.Env):
         # Observation noise
         self.obs_noise_pose = obs_noise_pose
         self.obs_noise_velocity = obs_noise_velocity
-        self.obs_noise_dropout = obs_noise_dropout
 
         # Camera
         self.camera_fov = camera_fov
@@ -136,48 +114,63 @@ class DroneRacingSimEnv(gym.Env):
         self.ceiling_height = ceiling_height
         self.arena_radius = arena_radius
 
-        # Random number generator
-        self._np_random: Optional[np.random.Generator] = None
+        # Reward settings
+        self.gate_reward = gate_reward
+        self.crash_penalty = crash_penalty
+        self.progress_scale = progress_scale
+        self.smooth_lambda = smooth_lambda
+
+        # Random generator
         if seed is not None:
-            self._np_random = np.random.default_rng(seed)
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+        self._rng = np.random.default_rng(seed)
 
-        # Spaces
-        self.action_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(4,), dtype=np.float32
+        # Create track (shared across all envs)
+        gates = self._create_track()
+        self.gates = gates
+
+        # Initialize dynamics
+        self.dynamics = QuadrotorDynamicsTorch(
+            num_envs=num_envs,
+            device=device,
+            dt=physics_dt,
+            control_dt=control_dt,
         )
-        self.observation_space = spaces.Box(
-            low=-np.inf, high=np.inf, shape=(HYBRID_STATE_DIM,), dtype=np.float32
+
+        # Initialize gate system
+        self.gate_system = GateSystemTorch(
+            gates=gates,
+            num_envs=num_envs,
+            device=device,
         )
 
-        # Initialize components (will be fully setup in reset())
-        self.nominal_params = QuadrotorParams()
-        self.dynamics: Optional[QuadrotorDynamics] = None
-        self.gate_system: Optional[GateSystem] = None
-        self.reward_fn = RacingRewardV2()
+        # Step counters [batch]
+        self.current_step = torch.zeros(num_envs, dtype=torch.long, device=self.device)
 
-        # State tracking
-        self.current_step = 0
-        self.prev_pos: Optional[np.ndarray] = None
-        self.last_obs: Optional[np.ndarray] = None
-        self.last_corners: Optional[np.ndarray] = None
+        # Previous positions for gate pass detection [batch, 3]
+        self.prev_pos = torch.zeros(num_envs, 3, device=self.device, dtype=torch.float32)
 
-        # Episode statistics
-        self.episode_gates_passed = 0
-        self.episode_total_reward = 0.0
+        # Previous actions for smoothness reward [batch, 4]
+        self.prev_action = torch.zeros(num_envs, 4, device=self.device, dtype=torch.float32)
 
-        # Renderer (lazy initialization)
+        # Previous potential for progress reward [batch]
+        self.prev_potential = torch.zeros(num_envs, device=self.device, dtype=torch.float32)
+
+        # Episode stats
+        self.episode_gates_passed = torch.zeros(num_envs, dtype=torch.long, device=self.device)
+        self.episode_total_reward = torch.zeros(num_envs, device=self.device, dtype=torch.float32)
+
+        # Spaces info (for SB3 compatibility)
+        self.single_observation_space_shape = (HYBRID_STATE_DIM,)
+        self.single_action_space_shape = (4,)
+
+        # Renderer (for monitor env)
         self._renderer = None
-
-    def _get_rng(self) -> np.random.Generator:
-        """Get random number generator, creating if needed."""
-        if self._np_random is None:
-            self._np_random = np.random.default_rng()
-        return self._np_random
+        self._monitor_env_idx = None
 
     def _create_track(self) -> list[Gate]:
         """Create track based on configuration."""
-        rng = self._get_rng()
-
         if self.track_type == "snake":
             return create_snake_track()
         elif self.track_type == "oval":
@@ -190,385 +183,380 @@ class DroneRacingSimEnv(gym.Env):
             return create_split_s_track()
         elif self.track_type == "random":
             return create_random_track(
-                num_gates=self.random_track_gates, rng=rng
+                num_gates=self.random_track_gates, rng=self._rng
             )
         elif self.track_type == "straight":
             return create_straight_track()
         else:
             raise ValueError(f"Unknown track type: {self.track_type}")
 
-    def _get_spawn_state(self) -> QuadrotorState:
-        """Get initial drone state near first gate."""
-        rng = self._get_rng()
-        gate = self.gate_system.current_gate
+    def _get_spawn_states(
+        self,
+        env_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Get initial spawn positions and orientations.
 
-        # Start behind the first gate, at ground level
-        gate_forward = gate.get_forward_vector()
-        spawn_pos = gate.position - gate_forward * self.spawn_distance
+        Args:
+            env_ids: [N] env indices to spawn, or None for all
 
-        # Spawn at ground level (for up-tilt camera to see gate centered)
+        Returns:
+            positions: [N, 3] spawn positions
+            orientations: [N, 4] spawn orientations (quaternion)
+        """
+        if env_ids is None:
+            n = self.num_envs
+        else:
+            n = len(env_ids)
+
+        # Get first gate (all envs start at gate 0)
+        gate = self.gates[0]
+        gate_pos = torch.tensor(gate.position, device=self.device, dtype=torch.float32)
+        gate_forward = torch.tensor(
+            gate.rotation @ np.array([0, 0, 1]),
+            device=self.device,
+            dtype=torch.float32,
+        )
+
+        # Spawn behind gate at ground level
+        spawn_pos = gate_pos - gate_forward * self.spawn_distance
         spawn_pos[2] = self.ground_height
 
-        # Add XY noise only
-        spawn_pos[0] += rng.uniform(-self.spawn_noise_pos, self.spawn_noise_pos)
-        spawn_pos[1] += rng.uniform(-self.spawn_noise_pos, self.spawn_noise_pos)
+        # Add per-env noise
+        positions = spawn_pos.unsqueeze(0).expand(n, -1).clone()
+        positions[:, :2] += torch.randn(n, 2, device=self.device) * self.spawn_noise_pos
 
-        # Face toward gate with noise
-        # Gate yaw=0 faces +Y, but drone yaw=0 faces +X, so add π/2
-        target_yaw = gate.yaw + np.pi / 2 + rng.uniform(
-            -self.spawn_noise_yaw, self.spawn_noise_yaw
-        )
+        # Orientation: face toward gate with noise
+        # Gate yaw=0 faces +Y, drone yaw=0 faces +X, so add pi/2
+        target_yaw = gate.yaw + np.pi / 2
+        yaws = target_yaw + torch.randn(n, device=self.device) * self.spawn_noise_yaw
+        euler = torch.zeros(n, 3, device=self.device, dtype=torch.float32)
+        euler[:, 2] = yaws
+        orientations = euler_to_quaternion_batch(euler)
 
-        # Create quaternion from yaw
-        from .dynamics import euler_to_quaternion
-        orientation = euler_to_quaternion(np.array([0, 0, target_yaw]))
-
-        return QuadrotorState(
-            position=spawn_pos,
-            velocity=np.zeros(3),
-            orientation=orientation,
-            angular_velocity=np.zeros(3),
-        )
+        return positions, orientations
 
     def reset(
         self,
-        *,
-        seed: Optional[int] = None,
-        options: Optional[dict[str, Any]] = None,
+        env_ids: Optional[torch.Tensor] = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Reset environment to initial state."""
-        if seed is not None:
-            self._np_random = np.random.default_rng(seed)
+        """Reset specified environments (or all if None).
 
-        rng = self._get_rng()
+        Args:
+            env_ids: [N] env indices to reset, or None for all
 
-        # Create track
-        gates = self._create_track()
-        self.gate_system = GateSystem(gates)
+        Returns:
+            obs: [batch, 150] observations as numpy
+            info: Dict with episode info
+        """
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, device=self.device)
 
-        # Apply domain randomization
-        if self.domain_rand:
-            params = randomize_params(self.nominal_params, rng)
-        else:
-            params = self.nominal_params.copy()
+        n = len(env_ids)
 
-        # Create dynamics
-        self.dynamics = QuadrotorDynamics(
-            params=params,
-            dt=self.physics_dt,
-            control_dt=self.control_dt,
+        # Get spawn states
+        positions, orientations = self._get_spawn_states(env_ids)
+
+        # Reset dynamics
+        self.dynamics.reset(
+            env_ids=env_ids,
+            position=positions,
+            orientation=orientations,
         )
 
-        # Get spawn state and reset dynamics
-        spawn_state = self._get_spawn_state()
-        self.dynamics.reset(spawn_state)
+        # Reset gate system
+        self.gate_system.reset(env_ids)
 
-        # Reset reward function
-        self.reward_fn.reset()
+        # Reset counters
+        self.current_step[env_ids] = 0
+        self.prev_pos[env_ids] = positions
+        self.prev_action[env_ids] = 0.0
+        self.prev_potential[env_ids] = 0.0
+        self.episode_gates_passed[env_ids] = 0
+        self.episode_total_reward[env_ids] = 0.0
 
-        # Reset tracking
-        self.current_step = 0
-        self.prev_pos = spawn_state.position.copy()
-        self.episode_gates_passed = 0
-        self.episode_total_reward = 0.0
-
-        # Get initial observation
-        obs, corners = self._build_observation()
-        self.last_obs = obs
-        self.last_corners = corners
+        # Build observations
+        obs = self._build_observations()
 
         info = {
-            "gates_total": len(gates),
-            "domain_rand_active": self.domain_rand,
+            "gates_total": len(self.gates),
         }
 
-        return obs, info
+        return obs.cpu().numpy(), info
 
-    def _project_corners_to_image(
-        self,
-        drone_pos: np.ndarray,
-        drone_ori: np.ndarray,
-        gate: Gate,
-    ) -> tuple[Optional[np.ndarray], np.ndarray]:
-        """
-        Project gate corners to simulated camera image plane.
+    def _build_observations(self) -> torch.Tensor:
+        """Build 150D observations for all envs.
 
         Returns:
-            corners: [4, 2] corners in [-1, 1] or None if not visible
-            confidences: [4] per-corner confidence scores
+            [batch, 150] observation tensor
         """
-        # Get gate corners in world frame
-        corners_world = gate.get_corners_world()  # [4, 3]
-
-        # Get camera transform
-        R_drone = quaternion_to_rotation_matrix(drone_ori)
-        c, s = np.cos(self.camera_tilt_rad), np.sin(self.camera_tilt_rad)
-
-        # Transform corners to camera frame
-        corners_cam = np.zeros((4, 3))
-        for i, corner in enumerate(corners_world):
-            # World to body frame
-            delta = corner - drone_pos
-            body_frame = R_drone.T @ delta
-
-            # Body frame: X=forward, Y=right, Z=up
-            # Camera frame: X=right, Y=down, Z=forward (depth)
-            cam_base = np.array([body_frame[1], -body_frame[2], body_frame[0]])
-
-            # Apply camera tilt (pitch around camera X-axis)
-            corners_cam[i] = np.array([
-                cam_base[0],
-                c * cam_base[1] - s * cam_base[2],
-                s * cam_base[1] + c * cam_base[2]
-            ])
-
-        # Check visibility (corners must be in front of camera)
-        visible = corners_cam[:, 2] > 0.1  # Minimum depth
-
-        if not np.all(visible):
-            # Some corners behind camera
-            return None, np.zeros(4)
-
-        # Project to normalized image coordinates using pinhole model
-        # Assume camera pointing along -Z in body frame (standard forward-facing camera)
-        # Actually, let's use +Z as forward (more intuitive for drone)
-        # corners_cam[:, 2] is depth (positive = in front)
-
-        # Simple pinhole projection
-        fx = fy = 1.0 / np.tan(self.camera_fov_rad / 2)  # Focal length
-
-        corners_2d = np.zeros((4, 2))
-        for i in range(4):
-            # Project: x_img = fx * X / Z, y_img = fy * Y / Z
-            corners_2d[i, 0] = fx * corners_cam[i, 0] / corners_cam[i, 2]
-            corners_2d[i, 1] = fy * corners_cam[i, 1] / corners_cam[i, 2]
-
-        # Check if within FOV (normalized coords should be in [-1, 1])
-        in_fov = np.all(np.abs(corners_2d) < 1.5, axis=1)  # Allow some margin
-
-        # Compute confidence based on visibility and distance
-        confidences = np.zeros(4)
-        for i in range(4):
-            if in_fov[i]:
-                # Confidence decreases with distance and increases when centered
-                distance = np.linalg.norm(corners_cam[i])
-                center_dist = np.linalg.norm(corners_2d[i])
-
-                # Base confidence from distance (1.0 at 2m, 0.5 at 20m)
-                dist_conf = np.clip(1.0 - distance / 40.0, 0.3, 1.0)
-
-                # Reduce confidence near edges
-                edge_penalty = np.clip(1.0 - center_dist, 0.5, 1.0)
-
-                confidences[i] = dist_conf * edge_penalty
-
-        if np.sum(confidences) < 0.5:
-            return None, confidences
-
-        return corners_2d, confidences
-
-    def _build_observation(self) -> tuple[np.ndarray, Optional[np.ndarray]]:
-        """
-        Build 150D observation matching PerceptionObsBuilderV2 format.
-
-        Returns:
-            obs: [150] observation vector
-            corners: [4, 2] corner positions for reward computation
-        """
-        rng = self._get_rng()
-        state = self.dynamics.state
-
-        # Get relative pose to current gate
-        pose = self.gate_system.get_relative_pose(
-            state.position, state.orientation
+        # Get relative pose to current gate [batch, 6]
+        pose = self.gate_system.get_relative_pose_batch(
+            self.dynamics.position,
+            self.dynamics.orientation,
         )
 
         # Add observation noise
         if self.obs_noise_pose > 0:
-            pose += rng.normal(0, self.obs_noise_pose, size=6)
+            pose = pose + torch.randn_like(pose) * self.obs_noise_pose
 
-        # Simulated covariance (small constant uncertainty)
-        covariance = np.full(6, 0.1, dtype=np.float32)
-
-        # Project corners and get confidence
-        corners, corner_conf = self._project_corners_to_image(
-            state.position,
-            state.orientation,
-            self.gate_system.current_gate,
+        # Simulated covariance [batch, 6]
+        covariance = torch.full(
+            (self.num_envs, COVARIANCE_DIM),
+            0.1,
+            device=self.device,
+            dtype=torch.float32,
         )
 
-        # Apply confidence dropout
-        if self.obs_noise_dropout > 0:
-            dropout = rng.random(4) < self.obs_noise_dropout
-            corner_conf = corner_conf * (1 - dropout.astype(np.float32))
+        # Corner confidence (simplified - based on gate visibility)
+        # For now, just use distance-based confidence
+        gate_dist = self.gate_system.distance_to_current_gate(self.dynamics.position)
+        conf = torch.clamp(1.0 - gate_dist / 40.0, 0.3, 1.0)  # [batch]
+        corner_conf = conf.unsqueeze(-1).expand(-1, CORNER_CONF_DIM)  # [batch, 4]
 
-        # Velocity: world frame linear + body frame angular
-        R = quaternion_to_rotation_matrix(state.orientation)
-        velocity = np.concatenate([
-            state.velocity,  # World frame linear velocity
-            state.angular_velocity,  # Body frame angular velocity
-        ])
+        # Velocity: world linear + body angular [batch, 6]
+        velocity = torch.cat([
+            self.dynamics.velocity,
+            self.dynamics.angular_velocity,
+        ], dim=-1)
 
-        # Add velocity noise
         if self.obs_noise_velocity > 0:
-            velocity += rng.normal(0, self.obs_noise_velocity, size=6)
+            velocity = velocity + torch.randn_like(velocity) * self.obs_noise_velocity
 
-        # Latent context: zeros (or small noise for robustness)
-        latent = rng.normal(0, 0.01, size=LATENT_DIM).astype(np.float32)
+        # Latent context (small noise) [batch, 128]
+        latent = torch.randn(
+            self.num_envs, LATENT_DIM,
+            device=self.device,
+            dtype=torch.float32,
+        ) * 0.01
 
-        # Build 150D observation
-        obs = np.zeros(HYBRID_STATE_DIM, dtype=np.float32)
-        obs[POSE_START:POSE_END] = pose.astype(np.float32)
-        obs[COVARIANCE_START:COVARIANCE_END] = covariance
-        obs[CORNER_CONF_START:CORNER_CONF_END] = corner_conf.astype(np.float32)
-        obs[VELOCITY_START:VELOCITY_END] = velocity.astype(np.float32)
-        obs[LATENT_START:LATENT_END] = latent
+        # Stack all components [batch, 150]
+        obs = torch.cat([
+            pose,           # [batch, 6]
+            covariance,     # [batch, 6]
+            corner_conf,    # [batch, 4]
+            velocity,       # [batch, 6]
+            latent,         # [batch, 128]
+        ], dim=-1)
 
-        return obs, corners
+        return obs
 
-    def _check_termination(self) -> tuple[bool, bool, str]:
-        """
-        Check for episode termination conditions.
+    def _compute_potential(self) -> torch.Tensor:
+        """Compute potential phi(s) based on progress toward gate.
 
         Returns:
-            terminated: Episode ended due to success/failure
-            truncated: Episode ended due to time limit
-            reason: Reason for termination
+            [batch] potential values
         """
-        state = self.dynamics.state
-        pos = state.position
+        # Get relative pose [batch, 6]
+        pose = self.gate_system.get_relative_pose_batch(
+            self.dynamics.position,
+            self.dynamics.orientation,
+        )
+        # tz (pose[:, 2]) is forward distance, negative = gate in front
+        return -pose[:, 2]
 
-        # Time limit
-        if self.current_step >= self.max_steps:
-            return False, True, "time_limit"
+    def _check_terminations(self) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+        """Check for episode terminations.
+
+        Returns:
+            terminated: [batch] bool tensor
+            truncated: [batch] bool tensor
+            reasons: List of termination reasons (for info)
+        """
+        pos = self.dynamics.position
+        euler = quaternion_to_euler_batch(self.dynamics.orientation)
+
+        # Time limit -> truncated
+        truncated = self.current_step >= self.max_steps
 
         # Ground collision
-        if pos[2] < self.ground_height:
-            return True, False, "ground_collision"
+        ground_collision = pos[:, 2] < self.ground_height
 
         # Ceiling collision
-        if pos[2] > self.ceiling_height:
-            return True, False, "ceiling_collision"
+        ceiling_collision = pos[:, 2] > self.ceiling_height
 
         # Arena boundary
-        if np.linalg.norm(pos[:2]) > self.arena_radius:
-            return True, False, "out_of_bounds"
+        out_of_bounds = torch.norm(pos[:, :2], dim=-1) > self.arena_radius
 
         # Gate collision
-        if self.gate_system.check_any_collision(pos, self.drone_radius):
-            return True, False, "gate_collision"
+        gate_collision = self.gate_system.check_collision_batch(pos, self.drone_radius)
 
-        # Extreme orientation (upside down)
-        euler = quaternion_to_euler(state.orientation)
-        if abs(euler[0]) > np.pi * 0.8 or abs(euler[1]) > np.pi * 0.8:
-            return True, False, "flipped"
+        # Flipped (extreme orientation)
+        flipped = (torch.abs(euler[:, 0]) > np.pi * 0.8) | (torch.abs(euler[:, 1]) > np.pi * 0.8)
 
-        return False, False, ""
+        # Combine all termination conditions
+        terminated = ground_collision | ceiling_collision | out_of_bounds | gate_collision | flipped
 
-    def step(
-        self, action: np.ndarray
-    ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
-        """
-        Take a step in the environment.
+        # Build reason list (for backward compat, but we won't use it much)
+        reasons = ["" for _ in range(self.num_envs)]
+
+        return terminated, truncated, reasons
+
+    def _compute_rewards(
+        self,
+        action: torch.Tensor,
+        gate_passed: torch.Tensor,
+        terminated: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute rewards for all envs.
 
         Args:
-            action: [4] action in [-1, 1]
+            action: [batch, 4] actions taken
+            gate_passed: [batch] bool tensor
+            terminated: [batch] bool tensor (crashed)
 
         Returns:
-            obs: [150] observation
-            reward: Scalar reward
-            terminated: Episode ended
-            truncated: Episode truncated
-            info: Additional information
+            [batch] rewards
         """
-        assert self.dynamics is not None, "Must call reset() first"
+        rewards = torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)
 
-        # Clip action to valid range
-        action = np.clip(action, -1, 1).astype(np.float32)
+        # Gate pass reward
+        rewards = rewards + gate_passed.float() * self.gate_reward
 
-        # Store previous position for gate pass detection
-        prev_pos = self.dynamics.state.position.copy()
+        # Crash penalty
+        rewards = rewards + terminated.float() * self.crash_penalty
+
+        # Progress reward (potential-based)
+        current_potential = self._compute_potential()
+        progress = (current_potential - self.prev_potential) * self.progress_scale
+        # Avoid fake reward spike on first step or after reset
+        valid_progress = self.current_step > 1
+        rewards = rewards + torch.where(valid_progress, progress, torch.zeros_like(progress))
+        self.prev_potential = current_potential
+
+        # Smoothness penalty
+        action_delta = action - self.prev_action
+        smooth_penalty = -self.smooth_lambda * (action_delta ** 2).sum(dim=-1)
+        valid_smooth = self.current_step > 1
+        rewards = rewards + torch.where(valid_smooth, smooth_penalty, torch.zeros_like(smooth_penalty))
+
+        return rewards
+
+    def step(
+        self,
+        actions: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        """Take a step in all environments.
+
+        Args:
+            actions: [batch, 4] actions as numpy array
+
+        Returns:
+            obs: [batch, 150] observations
+            rewards: [batch] rewards
+            terminateds: [batch] terminated flags
+            truncateds: [batch] truncated flags
+            infos: Dict with episode info
+        """
+        # Convert actions to GPU tensor
+        action = torch.from_numpy(actions).to(self.device, dtype=torch.float32)
+        action = torch.clamp(action, -1, 1)
+
+        # Store previous position for gate detection
+        prev_pos = self.dynamics.position.clone()
 
         # Step physics
         self.dynamics.step(action)
         self.current_step += 1
 
-        # Check gate pass
-        gate_passed = self.gate_system.check_pass(
-            self.dynamics.state.position, prev_pos
+        # Check gate passes
+        gate_passed = self.gate_system.check_pass_batch(
+            self.dynamics.position, prev_pos
         )
-        if gate_passed:
-            self.episode_gates_passed += 1
+        self.episode_gates_passed += gate_passed.long()
 
-        # Check termination
-        terminated, truncated, term_reason = self._check_termination()
-        is_crashed = terminated and term_reason not in ["", "time_limit"]
+        # Check terminations
+        terminated, truncated, _ = self._check_terminations()
 
-        # Build observation
-        obs, corners = self._build_observation()
-        self.last_obs = obs
-        self.last_corners = corners
+        # Compute rewards
+        rewards = self._compute_rewards(action, gate_passed, terminated)
+        self.episode_total_reward += rewards
 
-        # Compute reward using existing RacingRewardV2
-        reward, reward_info = self.reward_fn.compute(
-            obs=obs,
-            action=action,
-            corners=corners,
-            is_crashed=is_crashed,
-        )
+        # Update prev state
+        self.prev_pos = self.dynamics.position.clone()
+        self.prev_action = action.clone()
 
-        # Add gate pass bonus (in addition to RacingRewardV2's detection)
-        # RacingRewardV2 detects gate pass via pose, but we also use physics-based detection
-        if gate_passed and reward_info.get("gate", 0) == 0:
-            reward += self.reward_fn.gate_reward
-            reward_info["gate"] = self.reward_fn.gate_reward
+        # Build observations
+        obs = self._build_observations()
 
-        self.episode_total_reward += reward
-        self.prev_pos = prev_pos
+        # Auto-reset done environments
+        done = terminated | truncated
+        done_ids = done.nonzero(as_tuple=True)[0]
+        if len(done_ids) > 0:
+            # Store final info before reset
+            final_gates = self.episode_gates_passed[done_ids].clone()
+            final_rewards = self.episode_total_reward[done_ids].clone()
+            final_steps = self.current_step[done_ids].clone()
+
+            # Reset done envs
+            self.reset(done_ids)
+
+            # Get fresh observations for reset envs
+            obs = self._build_observations()
 
         # Build info dict
-        info = {
-            "reward_components": reward_info,
-            "gates_passed": self.episode_gates_passed,
-            "gates_total": self.gate_system.total_gates,
-            "current_gate": self.gate_system.current_gate_idx,
-            "position": self.dynamics.state.position.copy(),
-            "velocity": self.dynamics.state.velocity.copy(),
-            "speed": float(np.linalg.norm(self.dynamics.state.velocity)),
-            "step": self.current_step,
+        infos = {
+            "gates_passed": self.episode_gates_passed.cpu().numpy().copy(),
+            "gates_total": len(self.gates),
         }
 
-        if terminated or truncated:
-            info["episode"] = {
-                "gates_passed": self.episode_gates_passed,
-                "total_reward": self.episode_total_reward,
-                "length": self.current_step,
-                "termination_reason": term_reason,
-            }
+        # Add terminal info for SB3 (episode key expected by callbacks)
+        # Store BEFORE reset values for proper episode tracking
+        if len(done_ids) > 0:
+            infos["_terminal_observation"] = obs[done_ids].cpu().numpy()
+            infos["_final_episode_lengths"] = final_steps.cpu().numpy()
+            infos["_final_episode_rewards"] = final_rewards.cpu().numpy()
+            infos["_final_gates_passed"] = final_gates.cpu().numpy()
+            infos["_done_ids"] = done_ids.cpu().numpy()
 
-        # Auto-render for rgb_array mode (for SubprocVecEnv visualization)
-        if self.render_mode == "rgb_array":
-            info["rgb_frame"] = self.render()
+        return (
+            obs.cpu().numpy(),
+            rewards.cpu().numpy(),
+            terminated.cpu().numpy(),
+            truncated.cpu().numpy(),
+            infos,
+        )
 
-        return obs, reward, terminated, truncated, info
+    def enable_monitor_env(self, env_idx: int = 0):
+        """Enable rendering for a single environment.
 
-    def render(self):
-        """Render the environment."""
-        if self.render_mode is None:
+        Args:
+            env_idx: Which environment to render
+        """
+        from .renderer import DroneRacingSimRenderer
+
+        self._monitor_env_idx = env_idx
+        self._renderer = DroneRacingSimRenderer(
+            render_mode="rgb_array",
+            camera_fov=self.camera_fov,
+            camera_tilt=self.camera_tilt,
+        )
+
+    def render_monitor(self) -> Optional[np.ndarray]:
+        """Render the monitor environment.
+
+        Returns:
+            RGB image array or None if monitor not enabled
+        """
+        if self._renderer is None or self._monitor_env_idx is None:
             return None
 
-        if self._renderer is None:
-            from .renderer import DroneRacingSimRenderer
-            self._renderer = DroneRacingSimRenderer(
-                render_mode=self.render_mode,
-                camera_fov=self.camera_fov,
-                camera_tilt=self.camera_tilt,
-            )
+        from .dynamics import QuadrotorState
+
+        # Extract state for monitor env
+        idx = self._monitor_env_idx
+        state = QuadrotorState(
+            position=self.dynamics.position[idx].cpu().numpy(),
+            velocity=self.dynamics.velocity[idx].cpu().numpy(),
+            orientation=self.dynamics.orientation[idx].cpu().numpy(),
+            angular_velocity=self.dynamics.angular_velocity[idx].cpu().numpy(),
+        )
+
+        current_gate_idx = int(self.gate_system.current_gate_idx[idx].item())
 
         return self._renderer.render(
-            state=self.dynamics.state if self.dynamics else None,
-            gates=self.gate_system.gates if self.gate_system else [],
-            current_gate_idx=self.gate_system.current_gate_idx if self.gate_system else 0,
+            state=state,
+            gates=self.gates,
+            current_gate_idx=current_gate_idx,
         )
 
     def close(self):
@@ -577,53 +565,155 @@ class DroneRacingSimEnv(gym.Env):
             self._renderer.close()
             self._renderer = None
 
-    def set_curriculum_stage(self, stage: int) -> None:
-        """
-        Set curriculum stage for reward function.
+    @property
+    def unwrapped(self):
+        """Return self for unwrapped access."""
+        return self
 
-        Stage 1: 10 m/s, hinge=0.75
-        Stage 2: 15 m/s, hinge=0.85
-        Stage 3: 20 m/s, hinge=0.90
-        Stage 4: No cap, hinge=0.95
-        """
-        stages = {
-            1: (10.0, 0.75),
-            2: (15.0, 0.85),
-            3: (20.0, 0.90),
-            4: (None, 0.95),
-        }
 
-        if stage not in stages:
-            raise ValueError(f"Invalid stage {stage}, must be 1-4")
+class SB3VecEnvWrapper(VecEnv):
+    """
+    Wrapper to make DroneRacingSimEnvTorch compatible with SB3's VecEnv interface.
 
-        velocity_max, hinge_threshold = stages[stage]
-        self.reward_fn.set_curriculum_params(
-            velocity_max=velocity_max,
-            hinge_threshold=hinge_threshold,
+    This provides the expected attributes and methods for stable-baselines3.
+    Inherits from VecEnv to ensure proper type checking.
+    """
+
+    def __init__(self, env: DroneRacingSimEnvTorch):
+        self.env = env
+
+        # Create gym-like spaces
+        observation_space = gym.spaces.Box(
+            low=-np.inf,
+            high=np.inf,
+            shape=(HYBRID_STATE_DIM,),
+            dtype=np.float32,
         )
-        self.reward_fn.curriculum_stage = stage
+        action_space = gym.spaces.Box(
+            low=-1.0,
+            high=1.0,
+            shape=(4,),
+            dtype=np.float32,
+        )
 
+        # Initialize VecEnv base class
+        super().__init__(env.num_envs, observation_space, action_space)
 
-def make_vec_env(
-    n_envs: int = 8,
-    seed: Optional[int] = None,
-    **env_kwargs,
-) -> gym.vector.VectorEnv:
-    """
-    Create vectorized environments for parallel training.
+        # SB3 VecEnv attributes
+        self.metadata = {"render_modes": ["rgb_array"]}
 
-    Args:
-        n_envs: Number of parallel environments
-        seed: Random seed (each env gets seed + i)
-        **env_kwargs: Arguments passed to DroneRacingSimEnv
+    def reset(self) -> np.ndarray:
+        """Reset all environments.
 
-    Returns:
-        Vectorized environment
-    """
-    def make_env(i: int):
-        def _init():
-            env_seed = seed + i if seed is not None else None
-            return DroneRacingSimEnv(seed=env_seed, **env_kwargs)
-        return _init
+        Returns:
+            obs: [num_envs, obs_dim] observations
+        """
+        obs, _ = self.env.reset()
+        return obs
 
-    return gym.vector.AsyncVectorEnv([make_env(i) for i in range(n_envs)])
+    def step(
+        self, actions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+        """Take a step in all environments.
+
+        SB3 expects: obs, rewards, dones, infos
+        where dones = terminated OR truncated
+
+        Args:
+            actions: [num_envs, action_dim] actions
+
+        Returns:
+            obs, rewards, dones, infos
+        """
+        obs, rewards, terminated, truncated, info = self.env.step(actions)
+        dones = terminated | truncated
+
+        # Build mapping from done env indices to their pre-reset episode info
+        done_episode_info = {}
+        if "_done_ids" in info:
+            done_ids = info["_done_ids"]
+            for idx, env_id in enumerate(done_ids):
+                done_episode_info[int(env_id)] = {
+                    "l": int(info["_final_episode_lengths"][idx]),
+                    "r": float(info["_final_episode_rewards"][idx]),
+                    "gates_passed": int(info["_final_gates_passed"][idx]),
+                }
+
+        # SB3 expects list of dicts for infos
+        infos = []
+        for i in range(self.num_envs):
+            env_info = {
+                "gates_passed": int(info["gates_passed"][i]),
+                "gates_total": info["gates_total"],
+            }
+            if dones[i] and i in done_episode_info:
+                env_info["terminal_observation"] = obs[i]
+                env_info["episode"] = done_episode_info[i]
+            infos.append(env_info)
+
+        return obs, rewards, dones, infos
+
+    def step_wait(self):
+        """For AsyncVecEnv compatibility."""
+        pass
+
+    def step_async(self, actions):
+        """For AsyncVecEnv compatibility."""
+        self._actions = actions
+
+    def close(self):
+        """Close the environment."""
+        self.env.close()
+
+    def seed(self, seed: Optional[int] = None):
+        """Seed the environment."""
+        if seed is not None:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+
+    def env_method(self, method_name: str, *args, indices=None, **kwargs):
+        """Call a method on the underlying environment."""
+        if method_name == "render":
+            if self.env._renderer is not None:
+                return [self.env.render_monitor()]
+            return [None] * self.num_envs
+        elif method_name == "set_curriculum_stage":
+            # Not implemented in torch version yet
+            pass
+        else:
+            method = getattr(self.env, method_name, None)
+            if method is not None:
+                return method(*args, **kwargs)
+        return None
+
+    def get_attr(self, attr_name: str, indices=None):
+        """Get an attribute from the environment.
+
+        VecEnv expects a list of values, one per env.
+        """
+        if attr_name == "render_mode":
+            # Return list of render modes (all None for headless training)
+            return [None] * self.num_envs
+        value = getattr(self.env, attr_name, None)
+        # VecEnv expects a list
+        if indices is None:
+            return [value] * self.num_envs
+        return [value] * len(indices)
+
+    def set_attr(self, attr_name: str, value, indices=None):
+        """Set an attribute on the environment."""
+        setattr(self.env, attr_name, value)
+
+    @property
+    def unwrapped(self):
+        """Return the unwrapped environment."""
+        return self.env
+
+    @property
+    def envs(self):
+        """Return list containing self for compatibility."""
+        return [self]
+
+    def env_is_wrapped(self, wrapper_class, indices=None):
+        """Check if environments are wrapped with a given wrapper."""
+        return [False] * self.num_envs

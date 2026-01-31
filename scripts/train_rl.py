@@ -228,8 +228,8 @@ class CurriculumCallback(BaseCallback):
         recent = self._episode_successes[-100:]
         success_rate = sum(recent) / len(recent)
 
-        # Get current stage from environment
-        env = self.training_env.envs[0]
+        # Get current stage from environment (unwrap Monitor wrapper)
+        env = self.training_env.envs[0].unwrapped
         current_stage = env.get_curriculum_stage()
 
         # Log to TensorBoard
@@ -245,7 +245,7 @@ class CurriculumCallback(BaseCallback):
 
         # Advance if threshold met
         if success_rate > self.success_threshold and current_stage < 4:
-            env.set_curriculum_stage(current_stage + 1)
+            env.set_curriculum_stage(current_stage + 1)  # env already unwrapped above
 
             if self.verbose:
                 print(
@@ -298,7 +298,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="checkpoints/best_model.pt",
+        default="checkpoints/best_model_v2.pt",
         help="Path to Phase 1 perception model checkpoint",
     )
     parser.add_argument(
@@ -515,6 +515,7 @@ def main() -> int:
         checkpoint_path=args.checkpoint,
         device=args.device,
         use_compile=not args.no_compile,
+        use_v2=True,
         gate_reward=args.gate_reward,
         crash_penalty=args.crash_penalty,
         timeout_seconds=args.timeout,
@@ -600,6 +601,7 @@ def main() -> int:
             callback=callbacks,
             log_interval=args.log_interval,
             progress_bar=True,
+            reset_num_timesteps=not args.resume,  # Keep timestep count when resuming
         )
 
         # Save final model

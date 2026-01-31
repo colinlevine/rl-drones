@@ -182,7 +182,7 @@ def main() -> int:
                     with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
                         action = policy(obs_tensor)
 
-                    action = action.squeeze(0).cpu().numpy()
+                    action = action.squeeze(0).float().cpu().numpy()
 
                 # Step environment
                 obs, reward, terminated, truncated, info = env.step(action)

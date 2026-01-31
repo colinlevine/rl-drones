@@ -58,7 +58,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--perception-checkpoint",
         type=str,
-        default="checkpoints/best_model.pt",
+        default="checkpoints/best_model_v2.pt",
         help="Path to Phase 1 perception model checkpoint",
     )
     parser.add_argument(
@@ -272,6 +272,7 @@ def main() -> int:
         checkpoint_path=args.perception_checkpoint,
         device=args.device,
         use_compile=not args.no_compile,
+        use_v2=True,
     )
 
     # Load model

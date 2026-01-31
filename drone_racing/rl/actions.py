@@ -106,7 +106,8 @@ class LinuxGamepadHandler:
     recognizes as a standard Xbox 360 controller.
 
     Action mapping (4D continuous action vector in [-1, 1]):
-        action[0] -> ABS_Y (Throttle, inverted: -1=full up, 1=full down)
+        action[0] -> ABS_Y (Throttle: +1=full up, -1=full down)
+                     NOTE: Inverted internally for Xbox Y-axis convention
         action[1] -> ABS_X (Yaw: -1=left, 1=right)
         action[2] -> ABS_RY (Pitch: -1=forward, 1=backward)
         action[3] -> ABS_RX (Roll: -1=left, 1=right)
@@ -224,7 +225,7 @@ class LinuxGamepadHandler:
 
         Args:
             action: Array of shape (4,) with values in [-1, 1]:
-                [0] Throttle (ABS_Y): -1=full up, 1=full down
+                [0] Throttle: +1=full up, -1=full down
                 [1] Yaw (ABS_X): -1=left, 1=right
                 [2] Pitch (ABS_RY): -1=forward, 1=backward
                 [3] Roll (ABS_RX): -1=left, 1=right
@@ -236,8 +237,8 @@ class LinuxGamepadHandler:
             return int(val * AXIS_MAX)
 
         # Send axis values
-        # Throttle on left stick Y
-        self.device.emit(self._uinput.ABS_Y, scale(action[0]))
+        # Throttle on left stick Y (inverted: Xbox Y-axis has -1=up, +1=down)
+        self.device.emit(self._uinput.ABS_Y, scale(-action[0]))
         # Yaw on left stick X
         self.device.emit(self._uinput.ABS_X, scale(action[1]))
         # Pitch on right stick Y

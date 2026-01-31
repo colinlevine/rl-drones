@@ -48,7 +48,7 @@ class DroneRacingEnv(gym.Env):
     Action Space:
         Box(low=-1, high=1, shape=(4,), dtype=float32)
         Continuous control:
-            [0] Throttle: -1=up, 1=down
+            [0] Throttle: +1=up (max thrust), -1=down (no thrust)
             [1] Yaw: -1=left, 1=right
             [2] Pitch: -1=forward, 1=backward
             [3] Roll: -1=left, 1=right

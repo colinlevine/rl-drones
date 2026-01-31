@@ -172,8 +172,14 @@ ai-drone/
 │   ├── training/
 │   │   ├── phase1_perception.py     # V1 training
 │   │   └── phase1_perception_v2.py  # V2 training
+│   ├── sim/                   # NEW: MonoRace-style physics simulator
+│   │   ├── dynamics.py        # Quadrotor physics (MonoRace equations)
+│   │   ├── gates.py           # Gate system (pass/collision detection)
+│   │   ├── env.py             # Gymnasium environment (25k+ steps/sec)
+│   │   ├── renderer.py        # Optional 3D visualization
+│   │   └── README.md          # Detailed documentation
 │   └── rl/
-│       ├── env.py             # Gymnasium env (V1/V2 modes)
+│       ├── env.py             # Gymnasium env for DCL (V1/V2 modes)
 │       ├── obs_builders.py    # V1: 2080D stacked
 │       ├── obs_builders_v2.py # V2: 150D hybrid + corner caching
 │       ├── rewards.py         # V1: Basic reward function
@@ -183,7 +189,8 @@ ai-drone/
 │       ├── custom_policy.py   # SB3 mHCActorCriticPolicy wrapper
 │       └── SETUP.md           # DCL/Linux setup instructions
 ├── scripts/
-│   ├── train_rl.py            # RL training with BC warm-start
+│   ├── train_rl.py            # RL training in DCL with BC warm-start
+│   ├── train_rl_sim.py        # RL training in physics simulator
 │   ├── eval_rl.py             # Deterministic evaluation
 │   ├── eval_bc.py             # BC policy evaluation in DCL
 │   └── export_onnx.py         # ONNX export with validation
@@ -267,12 +274,12 @@ The BC policy uses the same `mHCPolicyNetwork` as RL, enabling direct weight tra
 
 | Channel | TII Convention | RL Convention | Formula |
 |---------|---------------|---------------|----------|
-| Thrust | 2000=up, 1000=down | -1=up, +1=down | `-(ch - 1500) / 500` |
+| Thrust | 2000=up, 1000=down | +1=up, -1=down | `(ch - 1500) / 500` |
 | Yaw | >1500=right | +1=right | `(ch - 1500) / 500` |
 | Pitch | >1500=back | +1=backward | `(ch - 1500) / 500` |
 | Roll | >1500=right | +1=right | `(ch - 1500) / 500` |
 
-**CRITICAL:** Thrust is **inverted** between TII and RL conventions!
+All channels use the same formula - TII and RL conventions now match directly.
 
 **Output:** `checkpoints/bc_policy.pt`
 
@@ -309,6 +316,46 @@ model.learn(total_timesteps=1_000_000)
 **BC Warm-Start:** The training script automatically loads `checkpoints/bc_policy.pt` if it exists, mapping `mhc.*` weights to `policy_net.*`. This provides a much better starting point than random initialization.
 
 **Output:** `checkpoints/ppo_drone_racing.zip`
+
+### Phase 3b: RL Training in Simulator (Alternative)
+
+For faster iteration without DCL, train in the MonoRace-style physics simulator:
+
+**Run:** `python scripts/train_rl_sim.py`
+
+```python
+from drone_racing.sim import DroneRacingSimEnv
+
+# High-throughput physics-based simulation
+env = DroneRacingSimEnv(
+    track="oval",           # oval, figure8, split_s, random, straight
+    domain_rand=True,       # Randomize physics params each episode
+)
+
+# Same 150D observation space as real perception
+obs, info = env.reset()     # obs.shape = (150,)
+```
+
+**Key Features:**
+- **25,000+ steps/sec** with vectorized environments (vs ~50 Hz with DCL)
+- **Domain randomization**: Mass, inertia, drag, motor response, latency
+- **Same observation format**: 150D hybrid state, seamless policy transfer
+- **No external dependencies**: Pure Python/NumPy physics
+
+**When to use simulator vs DCL:**
+
+| Scenario | Use Simulator | Use DCL |
+|----------|---------------|---------|
+| Initial policy training | ✓ | |
+| Hyperparameter search | ✓ | |
+| Architecture experiments | ✓ | |
+| Testing perception | | ✓ |
+| Final validation | | ✓ |
+| Real competition prep | | ✓ |
+
+See `drone_racing/sim/README.md` for detailed documentation.
+
+**Output:** `checkpoints/sim_rl/ppo_sim.zip`
 
 ---
 
@@ -488,12 +535,12 @@ DCL must be set to **Acro Mode** for correct physics. Other modes add altitude/s
 
 | Index | Axis | Mapping | Notes |
 |-------|------|---------|-------|
-| 0 | Throttle | ABS_Y | -1=full thrust (climb), +1=zero thrust (fall), 0≈hover |
+| 0 | Throttle | ABS_Y | +1=full thrust (climb), -1=zero thrust (fall), 0≈hover |
 | 1 | Yaw | ABS_X | -1=left, +1=right |
 | 2 | Pitch | ABS_RY | -1=forward, +1=backward |
 | 3 | Roll | ABS_RX | -1=left, +1=right |
 
-Note: Throttle uses gamepad Y-axis convention (inverted). The agent learns this mapping through RL.
+Note: The intuitive convention (+1=up) is used internally. The gamepad handler inverts throttle for Xbox Y-axis compatibility when interfacing with DCL.
 
 **Control Channel Normalization (TII Racing ↔ RL):**
 
@@ -501,22 +548,22 @@ When using TII Racing dataset for behavioral cloning, control channels must be n
 
 | Channel | TII Convention | RL Convention | PWM → RL Formula |
 |---------|---------------|---------------|------------------|
-| Thrust | 2000=up, 1000=down | -1=up, +1=down | `-(ch - 1500) / 500` |
+| Thrust | 2000=up, 1000=down | +1=up, -1=down | `(ch - 1500) / 500` |
 | Yaw | >1500=right | +1=right | `(ch - 1500) / 500` |
 | Pitch | >1500=back | +1=backward | `(ch - 1500) / 500` |
 | Roll | >1500=right | +1=right | `(ch - 1500) / 500` |
 
-**CRITICAL:** Thrust is **inverted** between TII and RL conventions!
+All channels use the same formula - TII and RL conventions match directly (intuitive: +1=up).
 
 ```python
 # PWM (1000-2000) → RL ([-1, 1])
-thrust_rl = -(channels_thrust - 1500) / 500  # INVERTED
+thrust_rl = (channels_thrust - 1500) / 500  # 2000→+1 (up), 1000→-1 (down)
 yaw_rl    = (channels_yaw - 1500) / 500
 pitch_rl  = (channels_pitch - 1500) / 500
 roll_rl   = (channels_roll - 1500) / 500
 
 # RL ([-1, 1]) → PWM (1000-2000)
-channels_thrust = 1500 - (thrust_rl * 500)  # INVERTED
+channels_thrust = 1500 + (thrust_rl * 500)  # +1→2000 (up), -1→1000 (down)
 channels_yaw    = 1500 + (yaw_rl * 500)
 channels_pitch  = 1500 + (pitch_rl * 500)
 channels_roll   = 1500 + (roll_rl * 500)

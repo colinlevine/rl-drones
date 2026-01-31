@@ -24,7 +24,7 @@ class BCPolicy(nn.Module):
         - latent [128]: scene context features
 
     Output: 4D action in [-1, 1]
-        - thrust: -1=up, +1=down
+        - thrust: +1=up (max thrust), -1=down (no thrust)
         - yaw: -1=left, +1=right
         - pitch: -1=forward, +1=backward
         - roll: -1=left, +1=right

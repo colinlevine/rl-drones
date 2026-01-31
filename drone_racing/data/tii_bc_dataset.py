@@ -22,10 +22,12 @@ class TIIBehavioralCloningDataset(Dataset):
     Actions are normalized control channels from human pilots.
 
     Control Channel Normalization (PWM 1000-2000 → RL [-1, 1]):
-        - Thrust: INVERTED! -(ch - 1500) / 500  (2000=up → -1, 1000=down → +1)
+        - Thrust: (ch - 1500) / 500  (2000=up → +1, 1000=down → -1)
         - Yaw:    (ch - 1500) / 500  (>1500=right → +1)
         - Pitch:  (ch - 1500) / 500  (>1500=back → +1)
         - Roll:   (ch - 1500) / 500  (>1500=right → +1)
+
+    Convention: +1=up/right/back, -1=down/left/forward (intuitive for user)
 
     Action vector order (matching RL env): [thrust, yaw, pitch, roll]
     """
@@ -155,9 +157,9 @@ class TIIBehavioralCloningDataset(Dataset):
     ) -> np.ndarray:
         """Normalize PWM controls (1000-2000) to RL range ([-1, 1]).
 
-        CRITICAL: Thrust is INVERTED between TII and RL conventions!
+        Convention matches naturally:
         - TII: 2000=up, 1000=down
-        - RL:  -1=up, +1=down
+        - RL:  +1=up, -1=down
 
         Args:
             thrust: PWM thrust value (1000-2000)
@@ -168,10 +170,8 @@ class TIIBehavioralCloningDataset(Dataset):
         Returns:
             action: [4] normalized action vector [thrust, yaw, pitch, roll]
         """
-        # Thrust: INVERTED! 2000 (up in TII) → -1 (up in RL)
-        thrust_rl = -(thrust - 1500) / 500
-
-        # Yaw, Pitch, Roll: Standard normalization
+        # Thrust, Yaw, Pitch, Roll Normalization
+        thrust_rl = (thrust - 1500) / 500
         yaw_rl = (yaw - 1500) / 500
         pitch_rl = (pitch - 1500) / 500
         roll_rl = (roll - 1500) / 500
@@ -278,8 +278,8 @@ def denormalize_controls(
 ) -> tuple[float, float, float, float]:
     """Convert RL actions ([-1, 1]) back to PWM (1000-2000).
 
-    CRITICAL: Thrust is INVERTED!
-    - RL: -1=up, +1=down
+    Convention matches naturally:
+    - RL: +1=up, -1=down
     - TII: 2000=up, 1000=down
 
     Args:
@@ -291,7 +291,7 @@ def denormalize_controls(
     Returns:
         Tuple of (thrust_pwm, yaw_pwm, pitch_pwm, roll_pwm)
     """
-    thrust_pwm = 1500 - (thrust_rl * 500)  # INVERTED
+    thrust_pwm = 1500 + (thrust_rl * 500)  # Direct mapping
     yaw_pwm = 1500 + (yaw_rl * 500)
     pitch_pwm = 1500 + (pitch_rl * 500)
     roll_pwm = 1500 + (roll_rl * 500)

@@ -168,6 +168,9 @@ class RacingRewardV2:
         if d_max < self.hinge_threshold:
             return 0.0
 
+        # Clamp d_max to prevent exp overflow (max penalty at d_max = 2.0)
+        d_max = min(d_max, 2.0)
+
         # Exponential penalty for corners near edge
         # penalty = -lambda * exp(k * (d_max - threshold))
         penalty = -self.hinge_lambda * np.exp(
@@ -362,6 +365,9 @@ class RacingRewardV2:
         # Update internal state for next step
         self._prev_action = action.copy()
         self._prev_pose = pose.copy()
+
+        # Clamp total reward to prevent overflow in SB3 buffers
+        total = float(np.clip(total, -1000.0, 1000.0))
 
         components["total"] = total
         return total, components

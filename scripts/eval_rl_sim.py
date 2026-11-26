@@ -3,7 +3,7 @@
 
 Usage:
     python scripts/eval_rl_sim.py
-    python scripts/eval_rl_sim.py --checkpoint checkpoints/sim_rl/ppo_sim.zip
+    python scripts/eval_rl_sim.py --checkpoint checkpoints/sim_rl/ppo_sim_best
     python scripts/eval_rl_sim.py --episodes 50 --render
     python scripts/eval_rl_sim.py --track random --domain-rand
 """
@@ -21,7 +21,7 @@ import torch
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-RL_CHECKPOINT = "checkpoints/sim_rl/ppo_sim.zip"
+RL_CHECKPOINT = "checkpoints/sim_rl/multi_track/final/ppo_sim_best"
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -43,7 +43,7 @@ def parse_args() -> argparse.Namespace:
         "--checkpoint",
         type=str,
         default=RL_CHECKPOINT,
-        help="Path to RL policy checkpoint (.zip)",
+        help="Path to RL policy checkpoint (without .zip extension)",
     )
     parser.add_argument(
         "--episodes",
@@ -60,21 +60,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--track",
         type=str,
-        default="oval",
-        choices=["oval", "figure8", "split_s", "random", "straight"],
+        default="drl",
+        choices=["circle", "oval", "figure8", "split_s", "random", "straight", "drl"],
         help="Track type",
     )
     parser.add_argument(
         "--domain-rand",
         action="store_true",
         help="Enable domain randomization",
-    )
-    parser.add_argument(
-        "--curriculum-stage",
-        type=int,
-        default=1,
-        choices=[1, 2, 3, 4],
-        help="Curriculum stage",
     )
     parser.add_argument(
         "--render",
@@ -121,26 +114,34 @@ def main() -> int:
     logger.info(f"Loading RL policy: {args.checkpoint}")
     model = PPO.load(args.checkpoint, device=args.device)
 
-    # Create environment
+    # Create environment (GPU-batched, single env for eval)
     from drone_racing.sim import DroneRacingSimEnv
 
     env = DroneRacingSimEnv(
-        render_mode="human" if args.render else None,
+        num_envs=1,
         track=args.track,
         domain_rand=args.domain_rand,
         max_steps=args.max_steps,
         seed=args.seed,
+        device=args.device,
     )
-    env.set_curriculum_stage(args.curriculum_stage)
+
+    # Enable monitor rendering if requested
+    if args.render:
+        import cv2
+        env.enable_monitor_env(env_idx=0)
+        logger.info("Monitor rendering enabled")
 
     logger.info(f"Track: {args.track}, Domain rand: {args.domain_rand}")
-    logger.info(f"Curriculum stage: {args.curriculum_stage}")
 
     # Evaluate
     episode_stats = []
 
     for ep in range(args.episodes):
         obs, info = env.reset()
+        # GPU env returns batched obs, squeeze for single env
+        if isinstance(obs, np.ndarray) and obs.ndim > 1:
+            obs = obs[0]
         episode_reward = 0.0
         episode_steps = 0
         gates_passed = 0
@@ -149,13 +150,30 @@ def main() -> int:
         while not done:
             action, _ = model.predict(obs, deterministic=True)
 
+            # GPU env expects batched actions
+            if action.ndim == 1:
+                action = action[np.newaxis, :]
+
             obs, reward, terminated, truncated, info = env.step(action)
+
+            # Unbatch results
+            if isinstance(obs, np.ndarray) and obs.ndim > 1:
+                obs = obs[0]
+            reward = float(reward[0]) if hasattr(reward, '__getitem__') else float(reward)
+            terminated = bool(terminated[0]) if hasattr(terminated, '__getitem__') else bool(terminated)
+            truncated = bool(truncated[0]) if hasattr(truncated, '__getitem__') else bool(truncated)
+            if isinstance(info, list):
+                info = info[0]
+
             episode_reward += reward
             episode_steps += 1
             gates_passed = info.get("gates_passed", gates_passed)
 
             if args.render:
-                env.render()
+                frame = env.render_monitor()
+                if frame is not None:
+                    cv2.imshow("Eval Monitor", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+                    cv2.waitKey(1)
 
             done = terminated or truncated
 
@@ -184,6 +202,8 @@ def main() -> int:
     logger.info("=" * 60)
 
     env.close()
+    if args.render:
+        cv2.destroyAllWindows()
     return 0
 
 

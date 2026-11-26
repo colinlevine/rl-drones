@@ -187,12 +187,14 @@ class SimCurriculumCallback:
                 eval_freq: int = 10000,
                 success_threshold: float = 0.8,
                 save_on_advance: bool = True,
+                save_path: str = "checkpoints/sim_rl",
                 verbose: int = 0,
             ):
                 super().__init__(verbose)
                 self.eval_freq = eval_freq
                 self.success_threshold = success_threshold
                 self.save_on_advance = save_on_advance
+                self.save_path = Path(save_path)
 
                 self._episode_gates: list[int] = []
                 self._episode_rewards: list[float] = []
@@ -254,9 +256,9 @@ class SimCurriculumCallback:
 
                     # Save checkpoint
                     if self.save_on_advance:
-                        path = f"checkpoints/sim_rl/ppo_stage{self._current_stage}.zip"
-                        Path(path).parent.mkdir(parents=True, exist_ok=True)
-                        self.model.save(path)
+                        path = self.save_path / f"ppo_stage{self._current_stage}.zip"
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        self.model.save(str(path))
                         if self.verbose:
                             print(f"Saved stage checkpoint: {path}")
 
@@ -394,8 +396,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--track",
         type=str,
-        default="snake",
-        choices=["snake", "oval", "figure8", "split_s", "random", "straight"],
+        default="circle",
+        choices=["circle", "oval", "figure8", "split_s", "random", "straight", "drl"],
         help="Track type",
     )
     parser.add_argument(
@@ -435,6 +437,38 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.1,
         help="Noise std for velocity observation",
+    )
+
+    # Reward settings
+    parser.add_argument(
+        "--gate-reward",
+        type=float,
+        default=50.0,
+        help="Reward for passing through a gate",
+    )
+    parser.add_argument(
+        "--crash-penalty",
+        type=float,
+        default=-50.0,
+        help="Penalty for crashing",
+    )
+    parser.add_argument(
+        "--progress-scale",
+        type=float,
+        default=10.0,
+        help="Scale for progress reward toward gate",
+    )
+    parser.add_argument(
+        "--smooth-lambda",
+        type=float,
+        default=0.05,
+        help="Weight for action smoothness penalty",
+    )
+    parser.add_argument(
+        "--velocity-scale",
+        type=float,
+        default=0.5,
+        help="Scale for velocity-toward-gate reward",
     )
 
     # Device
@@ -522,6 +556,11 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Path to existing RL model to resume training",
+    )
+    parser.add_argument(
+        "--reset-timesteps",
+        action="store_true",
+        help="Reset timestep counter when resuming (for multi-track training)",
     )
 
     # Seed
@@ -652,6 +691,11 @@ def main() -> int:
             max_steps=args.max_episode_steps,
             obs_noise_pose=args.obs_noise_pose,
             obs_noise_velocity=args.obs_noise_velocity,
+            gate_reward=args.gate_reward,
+            crash_penalty=args.crash_penalty,
+            progress_scale=args.progress_scale,
+            smooth_lambda=args.smooth_lambda,
+            velocity_scale=args.velocity_scale,
             seed=args.seed,
         )
 
@@ -757,9 +801,12 @@ def main() -> int:
                             logger.info(f"New best model! Mean reward: {mean_reward:.1f} -> {best_path}")
             return result
 
+    # Use parent directory of --save-path for checkpoint storage
+    checkpoint_dir = str(Path(args.save_path).parent)
+
     checkpoint_callback = CleanupCheckpointCallback(
         save_freq=args.save_interval // n_envs,  # Adjust for vec env
-        save_path="checkpoints/sim_rl",
+        save_path=checkpoint_dir,
         name_prefix="ppo_sim",
         save_replay_buffer=False,
         save_vecnormalize=False,
@@ -767,7 +814,7 @@ def main() -> int:
     )
 
     time_callback = SimTimeTrackingCallback(
-        save_path="checkpoints/sim_rl",
+        save_path=checkpoint_dir,
         save_freq=args.save_interval // n_envs,
         verbose=1,
     )
@@ -776,6 +823,7 @@ def main() -> int:
         eval_freq=args.save_interval // n_envs,
         success_threshold=0.8,
         save_on_advance=True,
+        save_path=checkpoint_dir,
         verbose=1,
     )
 
@@ -785,7 +833,7 @@ def main() -> int:
     callbacks = CallbackList(callback_list)
 
     # Ensure directories exist
-    Path("checkpoints/sim_rl").mkdir(parents=True, exist_ok=True)
+    Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
     Path("logs/sim_rl_tensorboard").mkdir(parents=True, exist_ok=True)
 
     # Optional throughput benchmark
@@ -819,13 +867,18 @@ def main() -> int:
     # Start training
     logger.info("=" * 60)
 
-    starting_timesteps = model.num_timesteps if args.resume else 0
-    if args.resume:
+    # Determine starting timesteps for progress bar
+    if args.resume and not args.reset_timesteps:
+        starting_timesteps = model.num_timesteps
         remaining = args.timesteps - starting_timesteps
         logger.info(f"Resuming from {starting_timesteps:,} / {args.timesteps:,} timesteps...")
         logger.info(f"Remaining: {remaining:,} timesteps")
     else:
-        logger.info(f"Starting training for {args.timesteps:,} timesteps...")
+        starting_timesteps = 0
+        if args.resume:
+            logger.info(f"Loading weights from checkpoint, training fresh {args.timesteps:,} timesteps...")
+        else:
+            logger.info(f"Starting training for {args.timesteps:,} timesteps...")
 
     if throughput:
         logger.info(f"  Env stepping at {throughput:,.0f} steps/sec (PPO training will be slower)")
@@ -854,12 +907,19 @@ def main() -> int:
                     self.last_timesteps = pbar.n
 
                 def _on_step(self) -> bool:
-                    self.pbar.update(self.num_timesteps - self.last_timesteps)
+                    try:
+                        self.pbar.update(self.num_timesteps - self.last_timesteps)
+                    except TypeError:
+                        # tqdm can fail at 100% when rate_fmt is None
+                        pass
                     self.last_timesteps = self.num_timesteps
                     return True
 
                 def _on_training_end(self):
-                    self.pbar.close()
+                    try:
+                        self.pbar.close()
+                    except TypeError:
+                        pass
 
             return _ProgressBarCallback(pbar)
 
@@ -867,12 +927,14 @@ def main() -> int:
     callbacks = CallbackList(callback_list)
 
     try:
+        # Reset timesteps if: not resuming, OR explicitly requested via --reset-timesteps
+        reset_timesteps = (not args.resume) or args.reset_timesteps
         model.learn(
             total_timesteps=args.timesteps,
             callback=callbacks,
             log_interval=args.log_interval,
             progress_bar=False,  # Use our custom progress bar
-            reset_num_timesteps=not args.resume,
+            reset_num_timesteps=reset_timesteps,
         )
 
         # Save final model
@@ -889,9 +951,27 @@ def main() -> int:
 
     finally:
         env.close()
+        # Force OpenCV cleanup
+        try:
+            import cv2
+            cv2.destroyAllWindows()
+            cv2.waitKey(1)
+        except Exception:
+            pass
+        # Force CUDA cleanup
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     logger.info("Training complete!")
-    return 0
+
+    # Force exit - some SB3/PyTorch threads don't exit cleanly
+    import os
+    os._exit(0)
 
 
 if __name__ == "__main__":

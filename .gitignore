@@ -60,3 +60,16 @@ Thumbs.db
 .env
 *.env
 credentials.json
+
+# Training artifacts (SB3 checkpoints, backups)
+*.zip
+checkpoints/sim_rl/
+checkpoints/backup_*/
+
+# Scratch screenshots at repo root
+/image.png
+/output-image*.png
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/

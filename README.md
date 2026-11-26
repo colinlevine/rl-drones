@@ -591,15 +591,15 @@ channels_roll   = 1500 + (roll_rl * 500)
 
 **SOTA Reward Function (V2):**
 
-The `RacingRewardV2` combines 5 components designed to beat MonoRace:
+The simulator combines 5 reward components tuned for fast gate navigation learning:
 
-| Component | Formula | Purpose |
-|-----------|---------|---------|
-| **Hinge Penalty** | `-λ·exp(k·(d_max - threshold))` | Keep corners away from PnP failure edges |
-| **Progress** | `φ(s_t) - φ(s_{t-1})` where φ = -tz | Reward momentum toward gate |
-| **Smoothness** | `-λ·Σ(aₜ - aₜ₋₁)²` | Prevent ESC-damaging oscillations |
-| **Gate Pass** | `+20` (sparse) | Successful traversal |
-| **Crash** | `-100` (sparse) | Collision penalty |
+| Component | Default | Formula | Purpose |
+|-----------|---------|---------|---------|
+| **Gate Pass** | +50 | Sparse on gate traversal | Primary goal |
+| **Progress** | scale=10 | `10 * (φ(t) - φ(t-1))` where φ=-tz | Strong navigation signal |
+| **Velocity** | scale=0.5 | `0.5 * dot(v, gate_dir)` | Reward moving toward gate |
+| **Crash** | -50 | Sparse on collision | Penalize crashes |
+| **Smoothness** | λ=0.05 | `-0.05 * ||aₜ - aₜ₋₁||²` | Smooth control |
 
 **Curriculum Learning:**
 

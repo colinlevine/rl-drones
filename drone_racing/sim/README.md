@@ -352,8 +352,8 @@ def check_collision(drone_pos, gate, drone_radius=0.15):
 # 4-gate oval
 env = DroneRacingSimEnv(num_envs=256, track="oval")
 
-# Snake track (challenging S-curves, 6 gates)
-env = DroneRacingSimEnv(num_envs=256, track="snake")
+# Circle track (curves and height changes, 8 gates)
+env = DroneRacingSimEnv(num_envs=256, track="circle")
 
 # Straight line for testing (5 gates)
 env = DroneRacingSimEnv(num_envs=256, track="straight")
@@ -375,27 +375,41 @@ Random tracks ensure:
 
 ## Reward Function
 
-Uses existing `RacingRewardV2` **unchanged**. The sim provides the data it needs:
+The simulator computes rewards using 5 components tuned for fast gate navigation learning:
 
-| Component | Data from Sim | Formula |
-|-----------|---------------|---------|
-| **Hinge Penalty** | `corners` [4, 2] | `-lambda*exp(k*(d_max - threshold))` |
-| **Progress** | `pose[2]` (tz) | `phi(s_t) - phi(s_{t-1})` where `phi = -tz` |
-| **Smoothness** | `action` | `-lambda*sum((a_t - a_{t-1})^2)` |
-| **Gate Pass** | Physics detection | `+20` sparse |
-| **Velocity** | `velocity` | Curriculum-based penalty |
-| **Crash** | `is_crashed` | `-100` sparse |
+| Component | Default | Formula | Purpose |
+|-----------|---------|---------|---------|
+| **Gate Pass** | +50 | Sparse on gate traversal | Primary goal |
+| **Progress** | scale=10 | `10 * (φ(t) - φ(t-1))` where `φ=-distance` | Navigate toward gate |
+| **Velocity** | scale=0.5 | `0.5 * dot(velocity, gate_direction)` | Reward moving toward gate |
+| **Crash** | -50 | Sparse on collision | Penalize crashes |
+| **Smoothness** | λ=0.05 | `-0.05 * ||a_t - a_{t-1}||²` | Smooth control |
 
-### How the Sim Provides Data
+### Reward Design Rationale
 
-```python
-# In env.step():
-reward, reward_info = self._reward.compute(
-    obs=obs,              # 150D observation (includes pose, velocity)
-    action=action,        # 4D action
-    corners=corners,      # [4, 2] simulated corner positions
-    is_crashed=is_crashed # From collision detection
-)
+The reward weights are tuned based on Swift (Nature 2023) achieving results in ~100M steps:
+
+- **Progress reward (10x)**: Strong navigation signal - key for learning to fly toward gates
+- **Velocity reward (new)**: Rewards velocity component toward gate, not just being closer
+- **Reduced crash penalty (-50 vs -100)**: Less dominating, allows more exploration
+- **Reduced smoothness (0.05 vs 0.1)**: Allows more aggressive maneuvers
+
+### Sim-to-Real Notes
+
+1. **Velocity**: In sim uses ground truth. In real deployment, velocity comes from pose differencing or IMU integration
+2. **Latent features**: In sim uses random noise (128D). Policy will need fine-tuning with real perception latents
+
+### CLI Override
+
+All reward parameters can be overridden via command line:
+
+```bash
+python scripts/train_rl_sim.py \
+    --gate-reward 50 \
+    --crash-penalty -50 \
+    --progress-scale 10 \
+    --smooth-lambda 0.05 \
+    --velocity-scale 0.5
 ```
 
 ---
@@ -469,7 +483,7 @@ python scripts/train_rl_sim.py --cpu --n-envs 8
 |--------|---------|-------------|
 | `--timesteps` | 1B | Total training steps |
 | `--n-envs` | 8192 | Parallel environments |
-| `--track` | snake | Track type |
+| `--track` | circle | Track type |
 | `--learning-rate` | 3e-4 | PPO learning rate |
 | `--n-steps` | 128 | Steps per rollout (128 × 8192 = ~1M samples/update) |
 | `--batch-size` | 8192 | Minibatch size |
@@ -640,7 +654,7 @@ class DroneRacingSimEnv:
         self,
         num_envs: int = 256,          # Number of parallel environments
         device: str = "cuda",          # "cuda" or "cpu"
-        track: str = "snake",          # Track type
+        track: str = "circle",          # Track type
         random_track_gates: int = 5,   # Gates for random tracks
         domain_rand: bool = False,     # Not implemented for GPU
         physics_dt: float = 0.01,      # Physics timestep

@@ -23,7 +23,7 @@ from .gates import (
     GateSystemTorch,
     create_oval_track,
     create_random_track,
-    create_snake_track,
+    create_circle_track,
     create_straight_track,
 )
 
@@ -52,7 +52,7 @@ class DroneRacingSimEnvTorch:
         num_envs: int = 256,
         device: str = "cuda",
         # Track configuration
-        track: str = "snake",
+        track: str = "circle",
         random_track_gates: int = 5,
         # Domain randomization (not implemented for GPU version yet)
         domain_rand: bool = False,
@@ -77,10 +77,11 @@ class DroneRacingSimEnvTorch:
         ceiling_height: float = 10.0,
         arena_radius: float = 50.0,
         # Reward settings
-        gate_reward: float = 20.0,
-        crash_penalty: float = -100.0,
-        progress_scale: float = 1.0,
-        smooth_lambda: float = 0.1,
+        gate_reward: float = 50.0,
+        crash_penalty: float = -50.0,
+        progress_scale: float = 10.0,
+        smooth_lambda: float = 0.05,
+        velocity_scale: float = 0.5,
         # Random seed
         seed: Optional[int] = None,
     ):
@@ -119,6 +120,7 @@ class DroneRacingSimEnvTorch:
         self.crash_penalty = crash_penalty
         self.progress_scale = progress_scale
         self.smooth_lambda = smooth_lambda
+        self.velocity_scale = velocity_scale
 
         # Random generator
         if seed is not None:
@@ -171,8 +173,8 @@ class DroneRacingSimEnvTorch:
 
     def _create_track(self) -> list[Gate]:
         """Create track based on configuration."""
-        if self.track_type == "snake":
-            return create_snake_track()
+        if self.track_type == "circle":
+            return create_circle_track()
         elif self.track_type == "oval":
             return create_oval_track()
         elif self.track_type == "figure8":
@@ -187,6 +189,9 @@ class DroneRacingSimEnvTorch:
             )
         elif self.track_type == "straight":
             return create_straight_track()
+        elif self.track_type == "drl":
+            from .gates import create_drl_track
+            return create_drl_track()
         else:
             raise ValueError(f"Unknown track type: {self.track_type}")
 
@@ -354,6 +359,17 @@ class DroneRacingSimEnvTorch:
         # tz (pose[:, 2]) is forward distance, negative = gate in front
         return -pose[:, 2]
 
+    def _get_gate_direction(self) -> torch.Tensor:
+        """Get unit vector from drone to current target gate.
+
+        Returns:
+            [batch, 3] unit direction vectors
+        """
+        gate_pos = self.gate_system.get_current_gate_positions()  # [batch, 3]
+        drone_pos = self.dynamics.position  # [batch, 3]
+        direction = gate_pos - drone_pos
+        return direction / (torch.norm(direction, dim=-1, keepdim=True) + 1e-8)
+
     def _check_terminations(self) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
         """Check for episode terminations.
 
@@ -419,15 +435,20 @@ class DroneRacingSimEnvTorch:
         current_potential = self._compute_potential()
         progress = (current_potential - self.prev_potential) * self.progress_scale
         # Avoid fake reward spike on first step or after reset
-        valid_progress = self.current_step > 1
-        rewards = rewards + torch.where(valid_progress, progress, torch.zeros_like(progress))
+        valid = self.current_step > 1
+        rewards = rewards + torch.where(valid, progress, torch.zeros_like(progress))
         self.prev_potential = current_potential
+
+        # Velocity toward gate reward
+        gate_direction = self._get_gate_direction()  # [batch, 3] unit vector to gate
+        velocity = self.dynamics.velocity  # [batch, 3]
+        velocity_toward = (velocity * gate_direction).sum(dim=-1)  # Dot product
+        rewards = rewards + torch.where(valid, velocity_toward * self.velocity_scale, torch.zeros_like(velocity_toward))
 
         # Smoothness penalty
         action_delta = action - self.prev_action
         smooth_penalty = -self.smooth_lambda * (action_delta ** 2).sum(dim=-1)
-        valid_smooth = self.current_step > 1
-        rewards = rewards + torch.where(valid_smooth, smooth_penalty, torch.zeros_like(smooth_penalty))
+        rewards = rewards + torch.where(valid, smooth_penalty, torch.zeros_like(smooth_penalty))
 
         return rewards
 

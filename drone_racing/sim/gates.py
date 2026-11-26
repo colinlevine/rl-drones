@@ -298,8 +298,8 @@ def create_straight_track(
     return gates
 
 
-def create_snake_track(height: float = 2.3) -> list[Gate]:
-    """Create a snake-like track with curves and height changes."""
+def create_circle_track(height: float = 2.3) -> list[Gate]:
+    """Create a circular track with curves and height changes."""
     gates = [
         # Start section - gentle intro
         Gate(position=np.array([0, 8, height]), yaw=0),
@@ -313,8 +313,50 @@ def create_snake_track(height: float = 2.3) -> list[Gate]:
         # Sharp left, low pass
         Gate(position=np.array([14, 4, height - 0.5]), yaw=3 * np.pi / 4),
         Gate(position=np.array([6, 2, height]), yaw=np.pi / 2),
-        # Return to start area
-        Gate(position=np.array([0, 8, height + 0.5]), yaw=np.pi / 4),
+    ]
+    return gates
+
+
+def create_drl_track(height: float = 2.3) -> list[Gate]:
+    """Create a DRL (Drone Racing League) style evaluation track.
+
+    Features 12 gates with:
+    - Rapid altitude changes (1.5m to 4.5m)
+    - Hairpin turns and banking maneuvers
+    - Dive gate section (rapid descent)
+    - Launch gate section (rapid climb)
+    - Low-altitude technical section
+
+    Total flight path: ~120m
+    """
+    gates = [
+        # Start section - speed buildup
+        Gate(position=np.array([0, 5, height]), yaw=0),
+        Gate(position=np.array([0, 15, height]), yaw=0),
+
+        # Launch section - rapid climb
+        Gate(position=np.array([0, 25, height + 1.2]), yaw=0),
+        Gate(position=np.array([5, 32, height + 2.2]), yaw=-np.pi / 4),
+
+        # High altitude sweeping turn
+        Gate(position=np.array([12, 35, height + 1.2]), yaw=-np.pi / 2),
+
+        # Dive section - rapid descent
+        Gate(position=np.array([18, 30, height - 0.3]), yaw=-3 * np.pi / 4),
+
+        # Low pass - minimum altitude technical section
+        Gate(position=np.array([20, 20, height - 0.8]), yaw=np.pi),
+
+        # Climbing escape with left turn
+        Gate(position=np.array([18, 10, height - 0.3]), yaw=3 * np.pi / 4),
+
+        # Hairpin turn
+        Gate(position=np.array([10, 5, height + 0.7]), yaw=np.pi / 2),
+        Gate(position=np.array([5, 10, height + 1.2]), yaw=np.pi / 4),
+
+        # Recovery and finish
+        Gate(position=np.array([0, 18, height + 0.2]), yaw=0),
+        Gate(position=np.array([0, 28, height]), yaw=0),
     ]
     return gates
 

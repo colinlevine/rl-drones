@@ -45,7 +45,7 @@ class mHCActorCriticPolicy(ActorCriticPolicy):
 
     Usage with SB3:
         from stable_baselines3 import PPO
-        from drone_racing.rl.custom_policy import mHCActorCriticPolicy
+        from rl_drones.rl.custom_policy import mHCActorCriticPolicy
 
         model = PPO(
             mHCActorCriticPolicy,

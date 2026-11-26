@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(
 
 def test_imports():
     """Test that all sim modules can be imported."""
-    from drone_racing.sim import (
+    from rl_drones.sim import (
         QuadrotorDynamics,
         QuadrotorParams,
         Gate,
@@ -48,7 +48,7 @@ class TestQuadrotorDynamics:
 
     def test_dynamics_init(self):
         """Test dynamics initialization."""
-        from drone_racing.sim import QuadrotorDynamics
+        from rl_drones.sim import QuadrotorDynamics
 
         dynamics = QuadrotorDynamics(num_envs=4, device="cuda")
 
@@ -59,7 +59,7 @@ class TestQuadrotorDynamics:
 
     def test_dynamics_reset(self):
         """Test dynamics reset."""
-        from drone_racing.sim import QuadrotorDynamics
+        from rl_drones.sim import QuadrotorDynamics
 
         dynamics = QuadrotorDynamics(num_envs=4, device="cuda")
 
@@ -74,7 +74,7 @@ class TestQuadrotorDynamics:
 
     def test_thrust_increases_altitude(self):
         """Test that positive thrust increases altitude."""
-        from drone_racing.sim import QuadrotorDynamics
+        from rl_drones.sim import QuadrotorDynamics
 
         dynamics = QuadrotorDynamics(num_envs=1, device="cuda")
         init_pos = torch.tensor([[0, 0, 5]], device="cuda", dtype=torch.float32)
@@ -94,7 +94,7 @@ class TestQuadrotorDynamics:
 
     def test_zero_thrust_falls(self):
         """Test that zero thrust causes falling."""
-        from drone_racing.sim import QuadrotorDynamics
+        from rl_drones.sim import QuadrotorDynamics
 
         dynamics = QuadrotorDynamics(num_envs=1, device="cuda")
         init_pos = torch.tensor([[0, 0, 5]], device="cuda", dtype=torch.float32)
@@ -114,7 +114,7 @@ class TestQuadrotorDynamics:
 
     def test_quaternion_normalization(self):
         """Test that orientation quaternion stays normalized."""
-        from drone_racing.sim import QuadrotorDynamics
+        from rl_drones.sim import QuadrotorDynamics
 
         dynamics = QuadrotorDynamics(num_envs=4, device="cuda")
         dynamics.reset()
@@ -136,7 +136,7 @@ class TestQuaternionUtils:
 
     def test_quaternion_to_rotation_matrix(self):
         """Test quaternion to rotation matrix conversion."""
-        from drone_racing.sim.dynamics import quaternion_to_rotation_matrix_batch
+        from rl_drones.sim.dynamics import quaternion_to_rotation_matrix_batch
 
         # Identity quaternion -> identity rotation
         q_identity = torch.tensor([[1, 0, 0, 0]], device="cuda", dtype=torch.float32)
@@ -146,7 +146,7 @@ class TestQuaternionUtils:
 
     def test_euler_quaternion_roundtrip(self):
         """Test Euler to quaternion to Euler conversion."""
-        from drone_racing.sim.dynamics import (
+        from rl_drones.sim.dynamics import (
             euler_to_quaternion_batch,
             quaternion_to_euler_batch,
         )
@@ -176,7 +176,7 @@ class TestGate:
 
     def test_gate_initialization(self):
         """Test gate initialization."""
-        from drone_racing.sim.gates import Gate
+        from rl_drones.sim.gates import Gate
 
         gate = Gate(position=np.array([5, 0, 2]), yaw=np.pi / 4)
 
@@ -187,7 +187,7 @@ class TestGate:
 
     def test_world_to_gate_transform(self):
         """Test coordinate transformation."""
-        from drone_racing.sim.gates import Gate
+        from rl_drones.sim.gates import Gate
 
         gate = Gate(position=np.array([10, 0, 2]), yaw=0)
 
@@ -203,7 +203,7 @@ class TestGate:
 
     def test_gate_corners(self):
         """Test gate corner positions."""
-        from drone_racing.sim.gates import Gate
+        from rl_drones.sim.gates import Gate
 
         gate = Gate(position=np.array([0, 0, 2]), yaw=0, width=2, height=2)
 
@@ -219,7 +219,7 @@ class TestGateSystem:
 
     def test_gate_system_initialization(self):
         """Test gate system initialization."""
-        from drone_racing.sim.gates import Gate, GateSystemTorch
+        from rl_drones.sim.gates import Gate, GateSystemTorch
 
         gates = [
             Gate(position=np.array([0, 0, 2])),
@@ -233,7 +233,7 @@ class TestGateSystem:
 
     def test_gate_pass_detection(self):
         """Test batched gate pass detection."""
-        from drone_racing.sim.gates import Gate, GateSystemTorch
+        from rl_drones.sim.gates import Gate, GateSystemTorch
 
         gates = [
             Gate(position=np.array([0, 0, 2]), yaw=0),
@@ -254,14 +254,14 @@ class TestTrackGeneration:
 
     def test_oval_track(self):
         """Test oval track generation."""
-        from drone_racing.sim.gates import create_oval_track
+        from rl_drones.sim.gates import create_oval_track
 
         gates = create_oval_track(num_gates=4)
         assert len(gates) == 4
 
     def test_random_track(self):
         """Test random track generation."""
-        from drone_racing.sim.gates import create_random_track
+        from rl_drones.sim.gates import create_random_track
 
         rng = np.random.default_rng(42)
         gates = create_random_track(num_gates=5, rng=rng)
@@ -269,7 +269,7 @@ class TestTrackGeneration:
 
     def test_straight_track(self):
         """Test straight track generation."""
-        from drone_racing.sim.gates import create_straight_track
+        from rl_drones.sim.gates import create_straight_track
 
         gates = create_straight_track(num_gates=3)
         assert len(gates) == 3
@@ -289,7 +289,7 @@ class TestDroneRacingSimEnv:
 
     def test_env_initialization(self):
         """Test environment initialization."""
-        from drone_racing.sim import DroneRacingSimEnv
+        from rl_drones.sim import DroneRacingSimEnv
 
         env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
 
@@ -301,7 +301,7 @@ class TestDroneRacingSimEnv:
 
     def test_env_step(self):
         """Test environment step."""
-        from drone_racing.sim import DroneRacingSimEnv
+        from rl_drones.sim import DroneRacingSimEnv
 
         env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
         env.reset(seed=42)
@@ -318,7 +318,7 @@ class TestDroneRacingSimEnv:
 
     def test_env_observation_format(self):
         """Test that observation matches expected 150D format."""
-        from drone_racing.sim import DroneRacingSimEnv
+        from rl_drones.sim import DroneRacingSimEnv
 
         env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight")
         obs, _ = env.reset(seed=42)
@@ -345,7 +345,7 @@ class TestSB3Wrapper:
 
     def test_wrapper_interface(self):
         """Test SB3 wrapper provides correct interface."""
-        from drone_racing.sim import DroneRacingSimEnv, SB3VecEnvWrapper
+        from rl_drones.sim import DroneRacingSimEnv, SB3VecEnvWrapper
 
         env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
         vec_env = SB3VecEnvWrapper(env)
@@ -364,7 +364,7 @@ class TestEnvThroughput:
     def test_gpu_throughput(self):
         """Test GPU environment throughput."""
         import time
-        from drone_racing.sim import DroneRacingSimEnv
+        from rl_drones.sim import DroneRacingSimEnv
 
         num_envs = 256
         env = DroneRacingSimEnv(num_envs=num_envs, device="cuda", track="oval")
@@ -403,10 +403,10 @@ class TestIntegration:
 
     def test_observation_compatibility(self):
         """Test that sim observations match perception format."""
-        from drone_racing.sim import DroneRacingSimEnv
+        from rl_drones.sim import DroneRacingSimEnv
 
         # Import observation indices from both sources
-        from drone_racing.rl.rewards_v2 import (
+        from rl_drones.rl.rewards_v2 import (
             POSE_START,
             POSE_END,
             COVARIANCE_START,

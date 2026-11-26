@@ -262,7 +262,7 @@ Use this if the drone behaves unexpectedly or you need to regain manual control.
 
 1. Check device exists: `ls /dev/input/js*`
 2. Verify with jstest: `jstest /dev/input/js0`
-3. In DCL, go to Settings > Controls and check for "AI-Drone Virtual Xbox 360"
+3. In DCL, go to Settings > Controls and check for "rl-drones Virtual Xbox 360"
 4. Try restarting DCL after the virtual gamepad is created
 
 ### Screen Capture Shows Black/Wrong Window

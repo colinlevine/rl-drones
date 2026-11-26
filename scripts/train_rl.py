@@ -304,7 +304,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--save-path",
         type=str,
-        default="checkpoints/ppo_drone_racing",
+        default="checkpoints/ppo_rl_drones",
         help="Path to save trained RL model",
     )
 
@@ -459,7 +459,7 @@ def check_prerequisites(checkpoint_path: str) -> bool:
     elif not os.access("/dev/uinput", os.W_OK):
         logger.error(
             "/dev/uinput not writable. Add user to 'uinput' group.\n"
-            "See: drone_racing/rl/actions.py for setup instructions."
+            "See: rl_drones/rl/actions.py for setup instructions."
         )
         all_ok = False
 
@@ -503,8 +503,8 @@ def main() -> int:
         )
         return 1
 
-    from drone_racing.rl.env import DroneRacingEnv
-    from drone_racing.rl import mHCActorCriticPolicy
+    from rl_drones.rl.env import DroneRacingEnv
+    from rl_drones.rl import mHCActorCriticPolicy
 
     # Create environment
     logger.info("Creating environment...")

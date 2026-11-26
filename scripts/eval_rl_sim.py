@@ -115,7 +115,7 @@ def main() -> int:
     model = PPO.load(args.checkpoint, device=args.device)
 
     # Create environment (GPU-batched, single env for eval)
-    from drone_racing.sim import DroneRacingSimEnv
+    from rl_drones.sim import DroneRacingSimEnv
 
     env = DroneRacingSimEnv(
         num_envs=1,

@@ -111,14 +111,14 @@ def main() -> int:
     logger.info("=" * 60)
 
     # Load BC policy
-    from drone_racing.rl import load_bc_policy
+    from rl_drones.rl import load_bc_policy
 
     logger.info(f"Loading BC policy: {args.checkpoint}")
     policy = load_bc_policy(args.checkpoint, device=args.device, use_compile=True)
     policy.eval()
 
     # Create environment
-    from drone_racing.sim import DroneRacingSimEnv
+    from rl_drones.sim import DroneRacingSimEnv
 
     env = DroneRacingSimEnv(
         render_mode="human" if args.render else None,

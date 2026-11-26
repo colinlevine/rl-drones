@@ -9,20 +9,20 @@ import pytest
 import torch
 from PIL import Image
 
-from drone_racing.data.base import DroneDataset, DroneSample, collate_drone_samples
-from drone_racing.data.sync import (
+from rl_drones.data.base import DroneDataset, DroneSample, collate_drone_samples
+from rl_drones.data.sync import (
     compute_delta_pose,
     find_nearest_timestamp,
     interpolate_poses,
     quaternion_to_euler,
     euler_to_quaternion,
 )
-from drone_racing.data.transforms import (
+from rl_drones.data.transforms import (
     get_train_transforms,
     get_val_transforms,
     denormalize,
 )
-from drone_racing.models.backbone import PerceptionBackbone, PerceptionModel
+from rl_drones.models.backbone import PerceptionBackbone, PerceptionModel
 
 
 class TestSyncUtilities:
@@ -242,7 +242,7 @@ class TestMockDataset:
 
     def test_mock_euroc_loading(self, mock_euroc_sequence):
         """Test loading mock EuRoC dataset."""
-        from drone_racing.data.euroc import EuRoCDataset
+        from rl_drones.data.euroc import EuRoCDataset
 
         dataset = EuRoCDataset(
             root=mock_euroc_sequence,

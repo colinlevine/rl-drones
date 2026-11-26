@@ -261,7 +261,7 @@ def main() -> int:
         logger.error("stable-baselines3 not installed. Run: pip install stable-baselines3")
         return 1
 
-    from drone_racing.rl.env import DroneRacingEnv
+    from rl_drones.rl.env import DroneRacingEnv
 
     # Create environment
     logger.info("Creating environment...")

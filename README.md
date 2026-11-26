@@ -1,4 +1,4 @@
-# AI Grand Prix - Autonomous Drone Racing Framework
+# rl-drones
 
 ## Overview
 
@@ -153,11 +153,11 @@ The doubly stochastic constraint provides a form of implicit regularization that
 ## Project Structure
 
 ```
-ai-drone/
+rl-drones/
 ├── pyproject.toml
 ├── configs/
 │   └── default.yaml           # V1 and V2 configurations
-├── drone_racing/
+├── rl_drones/
 │   ├── models/
 │   │   ├── backbone.py        # V1: ResNet-18 + heads
 │   │   ├── convnext_backbone.py  # V2: ConvNeXt-Nano
@@ -291,7 +291,7 @@ Fine-tune the BC policy using PPO in the DCL environment.
 
 ```python
 from stable_baselines3 import PPO
-from drone_racing.rl import make_env_v2, mHCActorCriticPolicy
+from rl_drones.rl import make_env_v2, mHCActorCriticPolicy
 
 # Create V2 environment
 env = make_env_v2(checkpoint_path="checkpoints/best_model_v2.pt")
@@ -315,7 +315,7 @@ model.learn(total_timesteps=1_000_000)
 
 **BC Warm-Start:** The training script automatically loads `checkpoints/bc_policy.pt` if it exists, mapping `mhc.*` weights to `policy_net.*`. This provides a much better starting point than random initialization.
 
-**Output:** `checkpoints/ppo_drone_racing.zip`
+**Output:** `checkpoints/ppo_rl_drones.zip`
 
 ### Phase 3b: RL Training in Simulator (GPU-Accelerated)
 
@@ -324,7 +324,7 @@ For fast iteration without DCL, train in the GPU-vectorized physics simulator:
 **Run:** `python scripts/train_rl_sim.py`
 
 ```python
-from drone_racing.sim import DroneRacingSimEnv
+from rl_drones.sim import DroneRacingSimEnv
 
 # GPU-batched physics simulation (default)
 env = DroneRacingSimEnv(
@@ -373,7 +373,7 @@ python scripts/train_rl_sim.py --cpu --n-envs 8
 | Final validation | | Yes |
 | Real competition prep | | Yes |
 
-See `drone_racing/sim/README.md` for detailed documentation.
+See `rl_drones/sim/README.md` for detailed documentation.
 
 **Output:** `checkpoints/sim_rl/ppo_sim.zip`
 
@@ -513,11 +513,11 @@ python scripts/benchmark_mhc_policy.py
 **Usage:**
 ```python
 # TRAINING: No compile (SB3 manages model, gradients work better uncompiled)
-from drone_racing.rl import mHCPolicyNetwork
+from rl_drones.rl import mHCPolicyNetwork
 policy = mHCPolicyNetwork(input_dim=150)
 
 # INFERENCE: Auto-compiles for 500Hz control
-from drone_racing.rl import create_mhc_policy
+from rl_drones.rl import create_mhc_policy
 policy = create_mhc_policy(device="cuda")  # 0.14ms P99
 
 # ONNX EXPORT: For TensorRT deployment on Orin NX
@@ -533,7 +533,7 @@ The `DroneRacingEnv` is a Gymnasium environment that interfaces with DCL (Drone 
 
 **V2 Mode (150D hybrid state):**
 ```python
-from drone_racing.rl import make_env_v2
+from rl_drones.rl import make_env_v2
 
 env = make_env_v2(checkpoint_path="checkpoints/best_model_v2.pt")
 obs, info = env.reset()  # obs.shape = (150,)

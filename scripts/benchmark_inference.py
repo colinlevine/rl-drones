@@ -152,13 +152,13 @@ def format_results(
 
 def create_v1_model(backbone: str = "resnet18", pretrained: bool = False):
     """Create V1 perception model."""
-    from drone_racing.models.backbone import PerceptionModel
+    from rl_drones.models.backbone import PerceptionModel
     return PerceptionModel(arch=backbone, pretrained=pretrained)
 
 
 def create_v2_model(pretrained: bool = False, use_compile: bool = False):
     """Create V2 perception model."""
-    from drone_racing.models.perception_v2 import PerceptionModelV2
+    from rl_drones.models.perception_v2 import PerceptionModelV2
 
     model = PerceptionModelV2(pretrained=pretrained, image_size=384)
 

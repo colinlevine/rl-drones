@@ -117,7 +117,7 @@ class LinuxGamepadHandler:
         _last_action: Last action sent for debugging.
     """
 
-    def __init__(self, device_name: str = "AI-Drone Virtual Xbox 360"):
+    def __init__(self, device_name: str = "rl-drones Virtual Xbox 360"):
         """Initialize virtual gamepad.
 
         Args:

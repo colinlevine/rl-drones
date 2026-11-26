@@ -584,7 +584,7 @@ def parse_args() -> argparse.Namespace:
 def make_env(env_id: int, args: argparse.Namespace, render_mode: str | None = None):
     """Create a single environment instance."""
     def _init():
-        from drone_racing.sim.env import DroneRacingSimEnv
+        from rl_drones.sim.env import DroneRacingSimEnv
 
         seed = args.seed + env_id if args.seed is not None else None
 
@@ -680,7 +680,7 @@ def main() -> int:
             use_gpu = False
 
     if use_gpu:
-        from drone_racing.sim.env import DroneRacingSimEnvTorch, SB3VecEnvWrapper
+        from rl_drones.sim.env import DroneRacingSimEnvTorch, SB3VecEnvWrapper
 
         gpu_env = DroneRacingSimEnvTorch(
             num_envs=n_envs,
@@ -716,7 +716,7 @@ def main() -> int:
             env = SubprocVecEnv(env_fns)
 
     # Import mHC policy
-    from drone_racing.rl import mHCActorCriticPolicy
+    from rl_drones.rl import mHCActorCriticPolicy
 
     # Create or load model
     if args.resume:

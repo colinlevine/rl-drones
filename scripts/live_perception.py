@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from drone_racing.rl.obs_builders_v2 import (
+from rl_drones.rl.obs_builders_v2 import (
     PerceptionObsBuilderV2,
     _find_dcl_window,
     _capture_x11_window,
@@ -58,7 +58,7 @@ def main():
 
     # Load perception model
     print(f"Loading perception model from {args.checkpoint}...")
-    from drone_racing.models.perception_v2 import PerceptionModelV2
+    from rl_drones.models.perception_v2 import PerceptionModelV2
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = PerceptionModelV2(pretrained=False, image_size=IMAGE_SIZE_V2)

@@ -25,7 +25,7 @@ operations not saturating GPU SMs. With torch.compile, mHC is FASTER than MLP.
 
 Usage:
     # For production inference (use factory function):
-    from drone_racing.rl.mhc_policy import create_mhc_policy
+    from rl_drones.rl.mhc_policy import create_mhc_policy
     policy = create_mhc_policy(device="cuda")  # Auto-compiles
 
     # For training (no compilation needed):

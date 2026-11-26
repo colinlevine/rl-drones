@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 import torch
 
-from drone_racing.training.phase1_perception import train_perception
+from rl_drones.training.phase1_perception import train_perception
 
 
 def load_config(config_path: str) -> dict:

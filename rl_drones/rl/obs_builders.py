@@ -179,7 +179,7 @@ class PerceptionObsBuilder:
         Returns:
             Frozen model ready for inference.
         """
-        from drone_racing.models.backbone import PerceptionModel
+        from rl_drones.models.backbone import PerceptionModel
 
         checkpoint_path = Path(checkpoint_path)
         if not checkpoint_path.exists():

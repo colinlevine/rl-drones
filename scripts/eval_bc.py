@@ -117,8 +117,8 @@ def main() -> int:
         return 1
 
     # Import components
-    from drone_racing.rl.bc_policy import BCPolicy
-    from drone_racing.rl.env import DroneRacingEnv
+    from rl_drones.rl.bc_policy import BCPolicy
+    from rl_drones.rl.env import DroneRacingEnv
 
     # Load BC policy
     logger.info(f"Loading BC policy from {args.bc_checkpoint}...")

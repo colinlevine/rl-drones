@@ -45,7 +45,7 @@ HYBRID_STATE_DIM = POSE_DIM + COVARIANCE_DIM + CORNER_CONF_DIM + VELOCITY_DIM + 
 
 
 class PerceptionModelV2(nn.Module):
-    """V2 Perception Model for AI Grand Prix.
+    """V2 Perception Model for autonomous drone racing.
 
     Combines ConvNeXt-Nano backbone with corner detection, EPro-PnP pose
     estimation, and latent context extraction for a modern hybrid architecture.

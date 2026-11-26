@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # V2 Observation dimensions
-from drone_racing.models.perception_v2 import HYBRID_STATE_DIM
+from rl_drones.models.perception_v2 import HYBRID_STATE_DIM
 
 # V2 uses 384x384 images
 IMAGE_SIZE_V2 = 384
@@ -224,7 +224,7 @@ class PerceptionObsBuilderV2:
         Returns:
             Frozen model
         """
-        from drone_racing.models.perception_v2 import PerceptionModelV2
+        from rl_drones.models.perception_v2 import PerceptionModelV2
 
         checkpoint_path = Path(checkpoint_path)
         if not checkpoint_path.exists():

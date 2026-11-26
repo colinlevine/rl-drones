@@ -13,7 +13,7 @@ import time
 import torch
 import torch.onnx
 
-from drone_racing.models.backbone import PerceptionBackbone, PerceptionModel
+from rl_drones.models.backbone import PerceptionBackbone, PerceptionModel
 
 
 def validate_onnx_export(

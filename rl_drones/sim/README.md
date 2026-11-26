@@ -56,7 +56,7 @@ This simulator replaces the DCL dependency for RL training with a fast, GPU-batc
 ## Quick Start
 
 ```python
-from drone_racing.sim import DroneRacingSimEnv
+from rl_drones.sim import DroneRacingSimEnv
 
 # GPU-batched physics simulation (default)
 env = DroneRacingSimEnv(
@@ -558,7 +558,7 @@ Elements displayed:
 ## File Structure
 
 ```
-drone_racing/sim/
+rl_drones/sim/
 +-- __init__.py      # Module exports
 +-- dynamics.py      # GPU-batched quadrotor physics
 +-- gates.py         # GPU-batched gate detection
@@ -685,7 +685,7 @@ class DroneRacingSimEnv:
 Wraps `DroneRacingSimEnv` for Stable Baselines 3 compatibility:
 
 ```python
-from drone_racing.sim import DroneRacingSimEnv, SB3VecEnvWrapper
+from rl_drones.sim import DroneRacingSimEnv, SB3VecEnvWrapper
 
 env = DroneRacingSimEnv(num_envs=256, device="cuda")
 vec_env = SB3VecEnvWrapper(env)

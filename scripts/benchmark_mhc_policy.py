@@ -28,7 +28,7 @@ import torch
 # Add project to path for direct execution
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from drone_racing.rl.mhc_policy import (
+from rl_drones.rl.mhc_policy import (
     mHCPolicyNetwork,
     sinkhorn_knopp,
     create_mhc_policy,

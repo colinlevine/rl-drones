@@ -103,7 +103,7 @@ Deterministic evaluation across **10 episodes × 1,000 steps (20.0 s @ 50 Hz)** 
 | `ppo_sim_figure8.zip` | `figure8` (8 gates/lap) | Stage 2 (200M) | **22.1 ± 0.5** | 13.0 m/s | 30.0 m/s | **100%** |
 | `ppo_sim_split_s.zip` | `split_s` (6 gates/lap) | Stage 3 (300M) | **36.9 ± 0.3** | 13.0 m/s | 26.2 m/s | **100%** |
 | `ppo_sim_oval.zip` | `oval` (4 gates/lap) | Stage 4 (400M) | **22.1 ± 0.3** | 18.9 m/s | 30.0 m/s | **100%** |
-| `ppo_sim_circle.zip` | `drl` *(zero-shot unseen, 12/lap)* | Stage 1 (100M) | 6.4 ± 3.1 *(max 9)* | 15.2 m/s | 29.1 m/s | 0% |
+| `ppo_sim_circle.zip` | `drl` *(zero-shot unseen, 12/lap)* | Stage 1 (100M) | 6.4 ± 3.1 *(up to 9/12)* | 15.2 m/s | 29.1 m/s | 0% |
 | `final (random)` | `random` | Stage 5 (500M) | 0.8 ± 1.4 | 14.8 m/s | 30.0 m/s | 0% |
 
 > [!IMPORTANT]

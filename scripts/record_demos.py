@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import cv2
 import matplotlib
 
 matplotlib.use("Agg")
@@ -36,6 +37,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from rl_drones.rl.custom_policy import load_ppo_checkpoint
 from rl_drones.sim import DroneRacingSimEnv
+from rl_drones.sim.gates import Gate
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +67,15 @@ class DemoSpec:
     seed: int = 42
 
 
-# Exact 1.0x real-time defaults: control_dt=0.02s, stride=4 -> 80ms/frame (12.5 fps).
-# GIF frame delays are quantized to 10ms centiseconds, so 80ms is exact 1.00x real time.
+# Exact 1.0x real-time defaults: control_dt=0.02s, stride=2 -> 40ms/frame (25.0 fps).
+# GIF frame delays are quantized to 10ms centiseconds, so 40ms is exact 1.00x real time.
 DEFAULT_SHOWCASE_SPECS: tuple[DemoSpec, ...] = (
     DemoSpec(
         track="circle",
         checkpoint="checkpoints/sim_rl/multi_track/circle/ppo_sim_best.zip",
         output="assets/sim/circle.gif",
-        steps=360,
-        stride=4,
+        steps=280,
+        stride=2,
         fps=0,
         seed=42,
     ),
@@ -81,8 +83,8 @@ DEFAULT_SHOWCASE_SPECS: tuple[DemoSpec, ...] = (
         track="split_s",
         checkpoint="checkpoints/sim_rl/multi_track/split_s/ppo_sim_best.zip",
         output="assets/sim/split_s.gif",
-        steps=320,
-        stride=4,
+        steps=260,
+        stride=2,
         fps=0,
         seed=42,
     ),
@@ -90,8 +92,8 @@ DEFAULT_SHOWCASE_SPECS: tuple[DemoSpec, ...] = (
         track="oval",
         checkpoint="checkpoints/sim_rl/multi_track/oval/ppo_sim_best.zip",
         output="assets/sim/oval.gif",
-        steps=320,
-        stride=4,
+        steps=260,
+        stride=2,
         fps=0,
         seed=42,
     ),
@@ -99,8 +101,8 @@ DEFAULT_SHOWCASE_SPECS: tuple[DemoSpec, ...] = (
         track="figure8",
         checkpoint="checkpoints/sim_rl/multi_track/figure8/ppo_sim_best.zip",
         output="assets/sim/figure8.gif",
-        steps=400,
-        stride=4,
+        steps=300,
+        stride=2,
         fps=0,
         seed=42,
     ),
@@ -224,28 +226,252 @@ def _compute_panel_crops(
     return full_box or (0, 0, w, h), None
 
 
+def _clip_and_project_segment(
+    p0_cam: np.ndarray,
+    p1_cam: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    z_near: float = 0.25,
+) -> Optional[tuple[tuple[int, int], tuple[int, int]]]:
+    """Clip a 3D camera-frame segment against z >= z_near and project to pixel coords."""
+    z0, z1 = float(p0_cam[2]), float(p1_cam[2])
+    if z0 < z_near and z1 < z_near:
+        return None
+    a = p0_cam.copy()
+    b = p1_cam.copy()
+    if z0 < z_near:
+        t = (z_near - z0) / max(1e-6, z1 - z0)
+        a = a + t * (b - a)
+    elif z1 < z_near:
+        t = (z_near - z1) / max(1e-6, z0 - z1)
+        b = b + t * (a - b)
+
+    u0 = int(round(cx + fx * a[0] / a[2]))
+    v0 = int(round(cy + fy * a[1] / a[2]))
+    u1 = int(round(cx + fx * b[0] / b[2]))
+    v1 = int(round(cy + fy * b[1] / b[2]))
+
+    # Reject wildly off-screen segments to prevent OpenCV overflow
+    lim = 4096
+    if max(abs(u0), abs(v0), abs(u1), abs(v1)) > lim:
+        # Clamp via Liang-Barsky style segment clipping to viewport margin
+        p0f = np.array([float(u0), float(v0)])
+        p1f = np.array([float(u1), float(v1)])
+        d = p1f - p0f
+        t0, t1 = 0.0, 1.0
+        for p_val, q_val in (
+            (-d[0], p0f[0] + lim),
+            (d[0], lim - p0f[0]),
+            (-d[1], p0f[1] + lim),
+            (d[1], lim - p0f[1]),
+        ):
+            if abs(p_val) < 1e-6:
+                if q_val < 0:
+                    return None
+            else:
+                r = q_val / p_val
+                if p_val < 0:
+                    t0 = max(t0, r)
+                else:
+                    t1 = min(t1, r)
+        if t0 > t1:
+            return None
+        q0 = p0f + t0 * d
+        q1 = p0f + t1 * d
+        u0, v0 = int(round(q0[0])), int(round(q0[1]))
+        u1, v1 = int(round(q1[0])), int(round(q1[1]))
+
+    return (u0, v0), (u1, v1)
+
+
+def _render_chase_pov(
+    drone_pos: np.ndarray,
+    cam_fwd: np.ndarray,
+    gates: list[Gate],
+    current_gate_idx: int,
+    speed_mps: float,
+    size: int = 320,
+    fov_deg: float = 105.0,
+) -> Image.Image:
+    """Render an upright, velocity-aligned FPV chase-cam with sky, horizon, ground grid, and all gates."""
+    h = size
+    w = size
+    cx, cy = w / 2.0, h / 2.0
+    fx = fy = (w / 2.0) / np.tan(np.radians(fov_deg) / 2.0)
+
+    # Right-handed upright camera basis: +X=right, +Y=down, +Z=forward
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    fwd = cam_fwd.astype(np.float64)
+    fwd /= max(1e-8, float(np.linalg.norm(fwd)))
+    right = np.cross(fwd, world_up)
+    r_norm = float(np.linalg.norm(right))
+    if r_norm < 1e-5:
+        right = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        right /= r_norm
+    up = np.cross(right, fwd)
+    down = -up
+
+    # Camera rotation matrix: world delta -> camera [right, down, forward]
+    R_w2c = np.vstack([right, down, fwd])
+
+    def to_cam(pt_world: np.ndarray) -> np.ndarray:
+        return R_w2c @ (pt_world - drone_pos)
+
+    # Horizon row in pixels (pitch = arcsin(fwd_z))
+    pitch = float(np.arcsin(np.clip(fwd[2], -0.95, 0.95)))
+    v_horizon = int(round(cy + fy * np.tan(pitch)))
+
+    # Sky & ground background (BGR for OpenCV)
+    img = np.empty((h, w, 3), dtype=np.uint8)
+    h_clamped = int(np.clip(v_horizon, 0, h))
+    if h_clamped > 0:
+        # Subtle vertical sky gradient (deep slate -> horizon blue-gray)
+        t = np.linspace(0.0, 1.0, h_clamped, dtype=np.float32)[:, None]
+        sky_top = np.array([48, 30, 20], dtype=np.float32)      # BGR
+        sky_bot = np.array([92, 66, 48], dtype=np.float32)      # BGR
+        sky_grad = (sky_top * (1.0 - t) + sky_bot * t).astype(np.uint8)
+        img[:h_clamped, :] = sky_grad[:, None, :]
+    if h_clamped < h:
+        # Ground plane with subtle depth darkening
+        t = np.linspace(0.0, 1.0, h - h_clamped, dtype=np.float32)[:, None]
+        gnd_far = np.array([44, 38, 34], dtype=np.float32)      # BGR
+        gnd_near = np.array([28, 24, 22], dtype=np.float32)     # BGR
+        gnd_grad = (gnd_far * (1.0 - t) + gnd_near * t).astype(np.uint8)
+        img[h_clamped:, :] = gnd_grad[:, None, :]
+
+    # Draw 3D perspective ground grid at z = 0 around drone
+    grid_step = 4.0
+    grid_radius = 44.0
+    gx0 = np.floor((drone_pos[0] - grid_radius) / grid_step) * grid_step
+    gx1 = np.ceil((drone_pos[0] + grid_radius) / grid_step) * grid_step
+    gy0 = np.floor((drone_pos[1] - grid_radius) / grid_step) * grid_step
+    gy1 = np.ceil((drone_pos[1] + grid_radius) / grid_step) * grid_step
+
+    grid_color = (64, 56, 50)  # subtle muted BGR
+    for x in np.arange(gx0, gx1 + 0.1, grid_step):
+        seg = _clip_and_project_segment(
+            to_cam(np.array([x, gy0, 0.0])),
+            to_cam(np.array([x, gy1, 0.0])),
+            fx, fy, cx, cy,
+        )
+        if seg is not None:
+            cv2.line(img, seg[0], seg[1], grid_color, 1, cv2.LINE_AA)
+    for y in np.arange(gy0, gy1 + 0.1, grid_step):
+        seg = _clip_and_project_segment(
+            to_cam(np.array([gx0, y, 0.0])),
+            to_cam(np.array([gx1, y, 0.0])),
+            fx, fy, cx, cy,
+        )
+        if seg is not None:
+            cv2.line(img, seg[0], seg[1], grid_color, 1, cv2.LINE_AA)
+
+    # Horizon line
+    if 0 <= v_horizon < h:
+        cv2.line(img, (0, v_horizon), (w - 1, v_horizon), (125, 98, 76), 1, cv2.LINE_AA)
+
+    # Subtle track path guide connecting consecutive gate centers
+    n_gates = len(gates)
+    if n_gates >= 2:
+        for i in range(n_gates):
+            p_a = gates[i].position.astype(np.float64)
+            p_b = gates[(i + 1) % n_gates].position.astype(np.float64)
+            seg = _clip_and_project_segment(to_cam(p_a), to_cam(p_b), fx, fy, cx, cy)
+            if seg is not None:
+                is_next_leg = (i == current_gate_idx)
+                col = (140, 115, 70) if is_next_leg else (82, 70, 58)
+                cv2.line(img, seg[0], seg[1], col, 1, cv2.LINE_AA)
+
+    # Draw all gates sorted farthest -> nearest (painter's algorithm)
+    gate_order = sorted(
+        range(n_gates),
+        key=lambda idx: float(np.linalg.norm(gates[idx].position - drone_pos)),
+        reverse=True,
+    )
+
+    for idx in gate_order:
+        gate = gates[idx]
+        is_current = (idx == current_gate_idx)
+        corners_w = gate.get_corners_world().astype(np.float64)  # [4, 3]: TL, TR, BR, BL
+        corners_c = [to_cam(c) for c in corners_w]
+        if all(c[2] < 0.25 for c in corners_c):
+            continue
+
+        # Support legs from bottom corners (BR=2, BL=3) down to ground z=0 for height perception
+        post_color = (70, 145, 95) if is_current else (68, 92, 130)
+        for bi in (2, 3):
+            bot_w = corners_w[bi]
+            gnd_w = np.array([bot_w[0], bot_w[1], 0.0], dtype=np.float64)
+            seg = _clip_and_project_segment(to_cam(bot_w), to_cam(gnd_w), fx, fy, cx, cy)
+            if seg is not None:
+                cv2.line(img, seg[0], seg[1], post_color, 2 if is_current else 1, cv2.LINE_AA)
+
+        # Gate frame edges (BGR: bright emerald/lime for target, warm orange for others)
+        frame_color = (153, 211, 52) if is_current else (60, 146, 251)
+        thickness = 3 if is_current else 2
+        for e in range(4):
+            seg = _clip_and_project_segment(corners_c[e], corners_c[(e + 1) % 4], fx, fy, cx, cy)
+            if seg is not None:
+                cv2.line(img, seg[0], seg[1], frame_color, thickness, cv2.LINE_AA)
+
+        # Target gate center marker
+        if is_current:
+            center_c = to_cam(gate.position.astype(np.float64))
+            if center_c[2] > 0.25:
+                u = int(round(cx + fx * center_c[0] / center_c[2]))
+                v = int(round(cy + fy * center_c[1] / center_c[2]))
+                if 0 <= u < w and 0 <= v < h:
+                    cv2.drawMarker(img, (u, v), (248, 189, 56), cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
+
+    # Subtle center reticle
+    ret_col = (180, 190, 200)
+    icx, icy = int(cx), int(cy)
+    cv2.line(img, (icx - 8, icy), (icx - 3, icy), ret_col, 1, cv2.LINE_AA)
+    cv2.line(img, (icx + 3, icy), (icx + 8, icy), ret_col, 1, cv2.LINE_AA)
+    cv2.line(img, (icx, icy - 8), (icx, icy - 3), ret_col, 1, cv2.LINE_AA)
+    cv2.line(img, (icx, icy + 3), (icx, icy + 8), ret_col, 1, cv2.LINE_AA)
+
+    # Minimal clean HUD readout (top-left of POV panel)
+    dist = float(np.linalg.norm(gates[current_gate_idx].position - drone_pos)) if gates else 0.0
+    alt = float(drone_pos[2])
+    cv2.putText(
+        img, f"ALT {alt:4.1f}m  DIST {dist:4.1f}m", (8, 18),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (226, 232, 240), 1, cv2.LINE_AA,
+    )
+
+    # Convert BGR -> RGB and add crisp subtitle header
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    pov_pil = Image.fromarray(rgb)
+    title_h = 22
+    panel = Image.new("RGB", (w, h + title_h), (255, 255, 255))
+    panel.paste(pov_pil, (0, title_h))
+    pdraw = ImageDraw.Draw(panel)
+    pfont = _load_font(size=12, bold=False, mono=False)
+    pdraw.text((w // 2, title_h // 2), "Chase-Cam FPV (Stabilized)", fill=(30, 41, 59), font=pfont, anchor="mm")
+    return panel
+
+
 def _compose_frame(
     raw_frame: np.ndarray,
+    pov_panel: Optional[Image.Image],
     telemetry: FrameTelemetry,
     track: str,
     box_3d: tuple[int, int, int, int],
-    box_pov: Optional[tuple[int, int, int, int]],
     target_width: int,
 ) -> Image.Image:
-    """Crop, lay out 3D + POV panels side by side, add dark header banner, and resize."""
+    """Crop 3D panel, pair with stabilized chase-cam POV, add dark header banner, and resize."""
     x0, y0, x1, y1 = box_3d
     panel_3d = Image.fromarray(raw_frame[y0:y1, x0:x1])
 
-    if box_pov is not None:
-        px0, py0, px1, py1 = box_pov
-        panel_pov = Image.fromarray(raw_frame[py0:py1, px0:px1])
-
+    if pov_panel is not None:
         # Scale POV panel cleanly so it is crisp and balanced next to the 3D plot
-        desired_pov_h = int(round(panel_3d.height * 0.80))
-        pov_scale = desired_pov_h / max(1, panel_pov.height)
-        pov_w = max(1, int(round(panel_pov.width * pov_scale)))
-        pov_h = max(1, int(round(panel_pov.height * pov_scale)))
-        panel_pov = panel_pov.resize((pov_w, pov_h), Image.Resampling.LANCZOS)
+        desired_pov_h = int(round(panel_3d.height * 0.86))
+        pov_scale = desired_pov_h / max(1, pov_panel.height)
+        pov_w = max(1, int(round(pov_panel.width * pov_scale)))
+        pov_h = max(1, int(round(pov_panel.height * pov_scale)))
+        panel_pov = pov_panel.resize((pov_w, pov_h), Image.Resampling.LANCZOS)
 
         outer_pad = 12
         divider_gap = 14
@@ -412,6 +638,7 @@ def record_demo(
     env.enable_monitor_env(env_idx=0)
 
     raw_frames: list[np.ndarray] = []
+    pov_panels: list[Image.Image] = []
     telemetries: list[FrameTelemetry] = []
 
     obs, _ = env.reset()
@@ -421,13 +648,19 @@ def record_demo(
     crashed = False
     speeds: list[float] = []
 
+    # Initialize smoothed velocity-aligned chase-cam direction toward first gate
+    init_pos = env.dynamics.position[0].detach().cpu().numpy().astype(np.float64)
+    init_to_gate = env.gates[0].position.astype(np.float64) - init_pos
+    cam_fwd = init_to_gate / max(1e-8, float(np.linalg.norm(init_to_gate)))
+
     try:
         for step in range(1, steps + 1):
             action, _ = model.predict(obs, deterministic=True)
             obs, _, terminated, truncated, info = env.step(action[np.newaxis, :])
             obs = obs[0]
 
-            vel = env.dynamics.velocity[0].detach().cpu().numpy()
+            pos = env.dynamics.position[0].detach().cpu().numpy().astype(np.float64)
+            vel = env.dynamics.velocity[0].detach().cpu().numpy().astype(np.float64)
             speed = float(np.linalg.norm(vel))
             speeds.append(speed)
 
@@ -437,11 +670,39 @@ def record_demo(
                 break
 
             gates_passed = int(info["gates_passed"][0])
+            cur_gate_idx = int(env.gate_system.current_gate_idx[0].item())
+
+            # Update smoothed upright flight-direction camera (velocity + gentle gate look-ahead)
+            to_gate = env.gates[cur_gate_idx].position.astype(np.float64) - pos
+            to_gate_norm = float(np.linalg.norm(to_gate))
+            to_gate_hat = to_gate / max(1e-8, to_gate_norm)
+            if speed > 1.5:
+                vel_hat = vel / speed
+                target_dir = 0.80 * vel_hat + 0.20 * to_gate_hat
+            else:
+                target_dir = to_gate_hat
+            target_dir /= max(1e-8, float(np.linalg.norm(target_dir)))
+            # Clamp vertical pitch to +/-35 deg so horizon stays readable on steep dives/climbs
+            max_sin = float(np.sin(np.radians(35.0)))
+            if abs(target_dir[2]) > max_sin:
+                horiz_scale = np.sqrt(max(1e-6, 1.0 - max_sin * max_sin)) / max(1e-6, float(np.linalg.norm(target_dir[:2])))
+                target_dir = np.array([target_dir[0] * horiz_scale, target_dir[1] * horiz_scale, np.sign(target_dir[2]) * max_sin])
+            cam_fwd = 0.78 * cam_fwd + 0.22 * target_dir
+            cam_fwd /= max(1e-8, float(np.linalg.norm(cam_fwd)))
 
             if step == 1 or step % stride == 0:
                 frame = env.render_monitor()
                 if frame is not None:
                     raw_frames.append(frame)
+                    pov_panels.append(
+                        _render_chase_pov(
+                            drone_pos=pos,
+                            cam_fwd=cam_fwd,
+                            gates=env.gates,
+                            current_gate_idx=cur_gate_idx,
+                            speed_mps=speed,
+                        )
+                    )
                     telemetries.append(
                         FrameTelemetry(
                             step=step,
@@ -461,10 +722,10 @@ def record_demo(
     if not raw_frames:
         raise RuntimeError(f"No frames rendered for track={track}.")
 
-    box_3d, box_pov = _compute_panel_crops(raw_frames)
+    box_3d, _ = _compute_panel_crops(raw_frames)
     composed_frames = [
-        _compose_frame(frame, tel, track, box_3d, box_pov, target_width=width)
-        for frame, tel in zip(raw_frames, telemetries)
+        _compose_frame(frame, pov_panel, tel, track, box_3d, target_width=width)
+        for frame, pov_panel, tel in zip(raw_frames, pov_panels, telemetries)
     ]
 
     output_path = Path(output)
@@ -547,8 +808,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--stride",
         type=int,
-        default=4,
-        help="Render every Nth simulation step.",
+        default=2,
+        help="Render every Nth simulation step (2 = 25 fps at exact 1x real time).",
     )
     parser.add_argument(
         "--fps",

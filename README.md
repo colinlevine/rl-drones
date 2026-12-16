@@ -266,7 +266,7 @@ python scripts/download_datasets.py --tii-racing
 
 ## Pretrained Checkpoints
 
-Large binary checkpoints are **not committed to git**; the 5 archived release weights (`274 MiB` total) are distributed externally via GitHub Releases / model archive:
+Large binary checkpoints are **not committed to git**; the 5 archived release weights (`274 MiB` total) plus `SHA256SUMS.txt` are hosted on the [**`v0.1.0-checkpoints` GitHub Release**](https://github.com/colinlevine/rl-drones/releases/tag/v0.1.0-checkpoints):
 
 | File | Size | Description | Verified Performance |
 |---|---:|---|---|

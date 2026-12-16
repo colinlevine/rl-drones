@@ -16,27 +16,24 @@
 
 ### Simulator RL Policies (mHC-PPO)
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/sim/circle.gif" alt="Circle track mHC-PPO rollout" width="100%" /><br />
-      <strong>Circle Track</strong> (<code>ppo_sim_circle.zip</code>)<br />
-      <sub>36.0 ± 0.0 gates / 20s · 15.4 m/s mean (29.3 m/s peak) · 100% survival · 1.0× real time @ 25 fps</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/sim/split_s.gif" alt="Split-S track mHC-PPO rollout" width="100%" /><br />
-      <strong>Split-S Track</strong> (<code>ppo_sim_split_s.zip</code>)<br />
-      <sub>36.9 ± 0.3 gates / 20s · 13.0 m/s mean (26.2 m/s peak) · 100% survival · 1.0× real time @ 25 fps</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="assets/sim/circle.gif" alt="Circle track mHC-PPO rollout" width="680" /><br />
+  <strong>Circle Track</strong> (<code>ppo_sim_circle.zip</code>)<br />
+  <sub>36.0 ± 0.0 gates / 20s · 15.4 m/s mean (29.3 m/s peak) · 100% survival · 1.0× real time @ 25 fps</sub>
+</p>
+
+<p align="center">
+  <img src="assets/sim/split_s.gif" alt="Split-S track mHC-PPO rollout" width="680" /><br />
+  <strong>Split-S Track</strong> (<code>ppo_sim_split_s.zip</code>)<br />
+  <sub>36.9 ± 0.3 gates / 20s · 13.0 m/s mean (26.2 m/s peak) · 100% survival · 1.0× real time @ 25 fps</sub>
+</p>
 
 *Note: Simulator RL policies operate directly on the ground-truth 150D physics state (no vision model in the loop). Each demo pairs the 3D track view with a stabilized, velocity-aligned chase camera for visualization.*
 
 ### Real-Footage Gate Perception (ConvNeXt-Nano + EPro-PnP)
 
 <p align="center">
-  <img src="assets/perception/tii_gate_detection.gif" alt="Real TII Racing gate corner detection and depth estimation" width="75%" /><br />
+  <img src="assets/perception/tii_gate_detection.gif" alt="Real TII Racing gate corner detection and depth estimation" width="440" /><br />
   <strong>TII Racing <code>flight-05p-ellipse</code> (4-gate lap, 1.0× real time)</strong><br />
   <sub>Retrained ConvNeXt-Nano (384×384) + CornerHead + differentiable EPro-PnP · 21.7 px RMSE &amp; 0.9985 mean confidence over 7,473 held-out frames</sub>
 </p>

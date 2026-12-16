@@ -254,8 +254,9 @@ python scripts/train_multi_track.py --steps-per-track 100000000
 # Benchmark compiled vs uncompiled mHC policy latency
 python scripts/benchmark_mhc_policy.py
 
-# Download public datasets for Phase 1 perception / Phase 2 BC
-python scripts/download_datasets.py --tii-racing
+# Download public datasets for Phase 1 perception / Phase 2 BC (optional; not needed for sim RL)
+python scripts/download_datasets.py --tii-racing   # TII-Racing (52 GB, 4-corner gate labels)
+python scripts/download_datasets.py                # EuRoC MAV (5 GB) + UZH-FPV (12 GB)
 ```
 
 - **Phase 1 Perception V2:** Run [`notebooks/03_train_phase1.ipynb`](notebooks/03_train_phase1.ipynb) → outputs `checkpoints/best_model_v2.pt`.

@@ -65,42 +65,43 @@ class DemoSpec:
     seed: int = 42
 
 
-# Tuned for ~1.5-2.0 clean laps in a smooth 6.5-7.5 s loop at 15 fps.
+# Exact 1.0x real-time defaults: control_dt=0.02s, stride=4 -> 80ms/frame (12.5 fps).
+# GIF frame delays are quantized to 10ms centiseconds, so 80ms is exact 1.00x real time.
 DEFAULT_SHOWCASE_SPECS: tuple[DemoSpec, ...] = (
     DemoSpec(
         track="circle",
         checkpoint="checkpoints/sim_rl/multi_track/circle/ppo_sim_best.zip",
         output="assets/sim/circle.gif",
-        steps=390,
+        steps=360,
         stride=4,
-        fps=15,
+        fps=0,
         seed=42,
     ),
     DemoSpec(
         track="split_s",
         checkpoint="checkpoints/sim_rl/multi_track/split_s/ppo_sim_best.zip",
         output="assets/sim/split_s.gif",
-        steps=330,
-        stride=3,
-        fps=15,
+        steps=320,
+        stride=4,
+        fps=0,
         seed=42,
     ),
     DemoSpec(
         track="oval",
         checkpoint="checkpoints/sim_rl/multi_track/oval/ppo_sim_best.zip",
         output="assets/sim/oval.gif",
-        steps=300,
-        stride=3,
-        fps=15,
+        steps=320,
+        stride=4,
+        fps=0,
         seed=42,
     ),
     DemoSpec(
         track="figure8",
         checkpoint="checkpoints/sim_rl/multi_track/figure8/ppo_sim_best.zip",
         output="assets/sim/figure8.gif",
-        steps=560,
-        stride=5,
-        fps=15,
+        steps=400,
+        stride=4,
+        fps=0,
         seed=42,
     ),
 )
@@ -284,15 +285,9 @@ def _compose_frame(
     metric_font = _load_font(size=12, bold=False, mono=True)
     metric_bold = _load_font(size=12, bold=True, mono=True)
 
-    # Left: live indicator dot + track title
-    dot_r = 4
-    dot_cx, dot_cy = 16, banner_h // 2
-    draw.ellipse(
-        [(dot_cx - dot_r, dot_cy - dot_r), (dot_cx + dot_r, dot_cy + dot_r)],
-        fill=(52, 211, 153),
-    )
+    # Left: track title
     track_label = TRACK_DISPLAY_NAMES.get(track, f"{track.upper()} TRACK")
-    draw.text((28, banner_h // 2), track_label, fill=(248, 250, 252), font=title_font, anchor="lm")
+    draw.text((14, banner_h // 2), track_label, fill=(248, 250, 252), font=title_font, anchor="lm")
 
     # Right: structured telemetry readout
     segments: list[tuple[str, tuple[int, int, int], ImageFont.FreeTypeFont | ImageFont.ImageFont]] = [
@@ -325,13 +320,13 @@ def _compose_frame(
 def _save_optimized_gif(
     images: list[Image.Image],
     output_path: Path,
-    fps: int,
+    duration_ms: int,
     colors: int = 224,
     use_convert: bool = True,
 ) -> Path:
     """Quantize frames with a shared adaptive palette and save an optimized GIF."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    duration_ms = max(10, int(round(1000.0 / fps)))
+    duration_ms = max(10, int(round(duration_ms / 10.0)) * 10)
 
     # Build a representative global palette using FASTOCTREE so rare accent
     # colors (orange/lime gates, purple trajectory, cyan velocity, HUD text)
@@ -473,10 +468,17 @@ def record_demo(
     ]
 
     output_path = Path(output)
-    _save_optimized_gif(composed_frames, output_path, fps=fps, colors=colors)
+    # fps <= 0 means exact 1.0x real time (stride * control_dt in milliseconds)
+    if fps <= 0:
+        duration_ms = max(10, int(round(stride * env.control_dt * 1000.0 / 10.0)) * 10)
+        effective_fps = round(1000.0 / duration_ms, 2)
+    else:
+        duration_ms = max(10, int(round(1000.0 / fps / 10.0)) * 10)
+        effective_fps = round(1000.0 / duration_ms, 2)
+    _save_optimized_gif(composed_frames, output_path, duration_ms=duration_ms, colors=colors)
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
-    duration_s = len(composed_frames) / fps
+    duration_s = len(composed_frames) * (duration_ms / 1000.0)
     final_w, final_h = composed_frames[0].size
     laps = gates_passed / max(1, gates_total)
 
@@ -486,7 +488,7 @@ def record_demo(
         "width": final_w,
         "height": final_h,
         "frames": len(composed_frames),
-        "fps": fps,
+        "fps": effective_fps,
         "duration_s": round(duration_s, 2),
         "size_mb": round(size_mb, 2),
         "gates_passed": gates_passed,
@@ -496,13 +498,13 @@ def record_demo(
         "crashed": crashed,
     }
     logger.info(
-        "Saved %s | %dx%d | %d frames (%.2fs @ %dfps) | %.2f MB | gates=%d (%.2f laps) | avg=%.1f m/s | crashed=%s",
+        "Saved %s | %dx%d | %d frames (%.2fs @ %.1ffps) | %.2f MB | gates=%d (%.2f laps) | avg=%.1f m/s | crashed=%s",
         stats["output"],
         final_w,
         final_h,
         stats["frames"],
         duration_s,
-        fps,
+        effective_fps,
         size_mb,
         gates_passed,
         laps,
@@ -545,14 +547,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--stride",
         type=int,
-        default=3,
+        default=4,
         help="Render every Nth simulation step.",
     )
     parser.add_argument(
         "--fps",
         type=int,
-        default=15,
-        help="Output GIF frame rate.",
+        default=0,
+        help="Output GIF frame rate (0 = exact 1.0x real time from stride * control_dt).",
     )
     parser.add_argument(
         "--width",

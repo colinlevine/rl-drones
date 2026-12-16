@@ -21,14 +21,14 @@ import torch.nn.functional as F
 GATE_WIDTH = 1.5  # meters
 GATE_HEIGHT = 1.5  # meters
 
-# 3D gate corners in gate-centered coordinate frame
+# 3D gate corners in gate-centered camera/image-aligned frame
 # Order: top-left, top-right, bottom-right, bottom-left
-# Y is up, X is right, Z points toward camera
+# X is right, Y is down (matching pinhole image coordinates), Z is forward
 GATE_CORNERS_3D = torch.tensor([
-    [-GATE_WIDTH / 2,  GATE_HEIGHT / 2, 0],  # top-left
-    [ GATE_WIDTH / 2,  GATE_HEIGHT / 2, 0],  # top-right
-    [ GATE_WIDTH / 2, -GATE_HEIGHT / 2, 0],  # bottom-right
-    [-GATE_WIDTH / 2, -GATE_HEIGHT / 2, 0],  # bottom-left
+    [-GATE_WIDTH / 2, -GATE_HEIGHT / 2, 0],  # top-left
+    [ GATE_WIDTH / 2, -GATE_HEIGHT / 2, 0],  # top-right
+    [ GATE_WIDTH / 2,  GATE_HEIGHT / 2, 0],  # bottom-right
+    [-GATE_WIDTH / 2,  GATE_HEIGHT / 2, 0],  # bottom-left
 ], dtype=torch.float32)
 
 
@@ -198,10 +198,12 @@ class EProPnP(nn.Module):
         corners_px = corners_2d * self.image_size
 
         # Simple initialization: assume gate is roughly frontal at estimated depth
-        # Estimate depth from apparent gate size
-        gate_width_px = torch.norm(corners_px[:, 1] - corners_px[:, 0], dim=-1)
-        gate_height_px = torch.norm(corners_px[:, 3] - corners_px[:, 0], dim=-1)
-        avg_size_px = (gate_width_px + gate_height_px) / 2
+        # Estimate depth symmetrically across all 4 gate edges
+        top_width_px = torch.norm(corners_px[:, 1] - corners_px[:, 0], dim=-1)
+        bot_width_px = torch.norm(corners_px[:, 2] - corners_px[:, 3], dim=-1)
+        left_height_px = torch.norm(corners_px[:, 3] - corners_px[:, 0], dim=-1)
+        right_height_px = torch.norm(corners_px[:, 2] - corners_px[:, 1], dim=-1)
+        avg_size_px = (top_width_px + bot_width_px + left_height_px + right_height_px) / 4.0
 
         # focal_length * real_size / pixel_size = depth
         fx = K[:, 0, 0]
@@ -273,11 +275,16 @@ class EProPnP(nn.Module):
         dt_xy = mean_error * depth / fx
         dt_z = (projected - corners_px).norm(dim=-1).mean(dim=-1, keepdim=True) * 0.1
 
+        # Per-sample depth sign: if projected spread > observed spread, push depth further
+        proj_spread = (projected - projected.mean(dim=1, keepdim=True)).norm(dim=-1).mean(dim=-1, keepdim=True)
+        obs_spread = (corners_px - corners_px.mean(dim=1, keepdim=True)).norm(dim=-1).mean(dim=-1, keepdim=True)
+        depth_sign = torch.sign(proj_spread - obs_spread)
+
         # Apply damped update
         damping = 0.5
         t_refined = t.clone()
         t_refined[:, :2] = t[:, :2] - damping * dt_xy
-        t_refined[:, 2:3] = t[:, 2:3] - damping * dt_z * torch.sign(weighted_error.sum())
+        t_refined[:, 2:3] = (t[:, 2:3] + damping * dt_z * depth_sign).clamp(min=0.1)
 
         return R, t_refined
 

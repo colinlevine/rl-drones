@@ -313,3 +313,22 @@ class mHCActorCriticPolicy(ActorCriticPolicy):
             "policy": self.policy_net.get_stream_weights(),
             "value": self.value_net.get_stream_weights(),
         }
+
+
+def load_ppo_checkpoint(
+    path: Union[str, Any],
+    env: Optional[Any] = None,
+    device: Union[torch.device, str] = "auto",
+    custom_objects: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+):
+    """Load an SB3 PPO checkpoint, falling back to mHCActorCriticPolicy if renamed."""
+    from stable_baselines3 import PPO
+
+    merged = dict(custom_objects or {})
+    if "policy_class" not in merged:
+        try:
+            return PPO.load(path, env=env, device=device, custom_objects=merged or None, **kwargs)
+        except ModuleNotFoundError:
+            merged["policy_class"] = mHCActorCriticPolicy
+    return PPO.load(path, env=env, device=device, custom_objects=merged, **kwargs)

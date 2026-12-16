@@ -163,9 +163,125 @@ class TestBackbone:
         model = PerceptionModel(arch="resnet18", pretrained=False)
 
         x = torch.randn(2, 3, 224, 224)
-        delta_pose = model(x)
+        output = model(x)
 
-        assert delta_pose.shape == (2, 6)
+        assert isinstance(output, dict)
+        assert output["delta_pose"].shape == (2, 6)
+
+
+class TestEProPnP:
+    """Test EPro-PnP differentiable pose estimation."""
+
+    def test_frontal_gate_y_down_reprojection_and_depth(self):
+        """Frontal gate in Y-down normalized coords has <1e-3 reproj error and accurate depth."""
+        from rl_drones.models.epro_pnp import EProPnP, GATE_WIDTH
+
+        image_size = 384
+        focal_length = 500.0
+        target_depth = 5.0
+        pnp = EProPnP(num_iterations=3, image_size=image_size, focal_length=focal_length)
+
+        # Half-size in normalized [0, 1] coords for a centered frontal 1.5m gate at z=5.0m
+        h = (focal_length * (GATE_WIDTH / 2.0) / target_depth) / image_size
+        corners = torch.tensor(
+            [[
+                [0.5 - h, 0.5 - h],  # top-left
+                [0.5 + h, 0.5 - h],  # top-right
+                [0.5 + h, 0.5 + h],  # bottom-right
+                [0.5 - h, 0.5 + h],  # bottom-left
+            ]],
+            dtype=torch.float32,
+        )
+        conf = torch.ones(1, 4)
+
+        pose, covariance = pnp(corners, conf)
+        reproj_err = pnp.compute_reprojection_error(corners, pose)
+
+        assert pose.shape == (1, 6)
+        assert covariance.shape == (1, 6)
+        assert reproj_err.max().item() < 1e-3, f"Reprojection error too high: {reproj_err}"
+        assert torch.isclose(pose[0, 2], torch.tensor(target_depth), atol=1e-3)
+
+    def test_pose_reprojection_loss_symmetric_corner_gradients(self):
+        """Gradients wrt all 4 corners have equal norms for a centered frontal square gate."""
+        import torch.nn.functional as F
+        from rl_drones.models.epro_pnp import EProPnP
+
+        pnp = EProPnP(num_iterations=3, image_size=384, focal_length=500.0)
+
+        # Ground-truth frontal square gate (dyadic normalized half-size)
+        h_gt = 0.125
+        gt_corners = torch.tensor(
+            [[
+                [0.5 - h_gt, 0.5 - h_gt],
+                [0.5 + h_gt, 0.5 - h_gt],
+                [0.5 + h_gt, 0.5 + h_gt],
+                [0.5 - h_gt, 0.5 + h_gt],
+            ]],
+            dtype=torch.float32,
+        )
+
+        # Predicted centered frontal square gate at a different scale
+        h_pred = 0.25
+        pred_corners = torch.tensor(
+            [[
+                [0.5 - h_pred, 0.5 - h_pred],
+                [0.5 + h_pred, 0.5 - h_pred],
+                [0.5 + h_pred, 0.5 + h_pred],
+                [0.5 - h_pred, 0.5 + h_pred],
+            ]],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        conf = torch.ones(1, 4)
+        visibility = torch.ones(1, 4)
+
+        pred_pose, _ = pnp(pred_corners, conf)
+        reproj_error = pnp.compute_reprojection_error(gt_corners, pred_pose).clamp(max=2.0)
+        weighted_error = reproj_error * visibility
+        loss = F.smooth_l1_loss(
+            weighted_error,
+            torch.zeros_like(weighted_error),
+            reduction="sum",
+        ) / (visibility.sum() + 1e-6)
+        loss.backward()
+
+        assert pred_corners.grad is not None
+        grad_norms = pred_corners.grad.norm(dim=-1)[0]  # [4]
+        assert torch.all(grad_norms > 0), f"Expected non-zero corner gradients, got {grad_norms}"
+        assert torch.allclose(grad_norms, grad_norms[0].expand_as(grad_norms), atol=1e-6), (
+            f"Asymmetric corner gradient norms: {grad_norms}"
+        )
+
+    def test_batch_independence(self):
+        """Batch size > 1 produces identical per-sample poses regardless of other batch items."""
+        from rl_drones.models.epro_pnp import EProPnP
+
+        pnp = EProPnP(num_iterations=3, image_size=384, focal_length=500.0)
+        pnp.eval()
+
+        # Two distinct non-square gates with opposite spread-error signs
+        corners_a = torch.tensor(
+            [[[0.20, 0.25], [0.80, 0.22], [0.75, 0.78], [0.22, 0.75]]],
+            dtype=torch.float32,
+        )
+        corners_b = torch.tensor(
+            [[[0.20, 0.30], [0.80, 0.30], [0.80, 0.70], [0.20, 0.70]]],
+            dtype=torch.float32,
+        )
+        conf_a = torch.tensor([[0.9, 0.8, 0.95, 0.85]])
+        conf_b = torch.tensor([[0.7, 0.9, 0.6, 0.8]])
+
+        with torch.no_grad():
+            pose_a_solo, _ = pnp(corners_a, conf_a)
+            pose_b_solo, _ = pnp(corners_b, conf_b)
+            pose_batch, _ = pnp(
+                torch.cat([corners_a, corners_b], dim=0),
+                torch.cat([conf_a, conf_b], dim=0),
+            )
+
+        assert torch.allclose(pose_batch[0], pose_a_solo[0], atol=1e-5)
+        assert torch.allclose(pose_batch[1], pose_b_solo[0], atol=1e-5)
 
 
 class TestDroneSample:

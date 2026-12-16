@@ -196,10 +196,16 @@ class TestGate:
         point_gate = gate.world_to_gate(point)
         np.testing.assert_array_almost_equal(point_gate, [0, 0, 0])
 
-        # Point in front of gate
-        point = np.array([10, 0, 5])
+        # Point past gate along forward direction (+Y in world -> +Z in gate frame)
+        point = np.array([10, 3, 2])
         point_gate = gate.world_to_gate(point)
+        np.testing.assert_array_almost_equal(point_gate, [0, 0, 3])
         assert point_gate[2] > 0  # Z positive in gate frame
+
+        # Point above gate center (+Z in world -> +Y in gate frame)
+        point_above = np.array([10, 0, 5])
+        point_above_gate = gate.world_to_gate(point_above)
+        np.testing.assert_array_almost_equal(point_above_gate, [0, 3, 0])
 
     def test_gate_corners(self):
         """Test gate corner positions."""
@@ -210,8 +216,10 @@ class TestGate:
         corners_world = gate.get_corners_world()
         assert corners_world.shape == (4, 3)
 
-        # All corners at height 2
-        assert np.allclose(corners_world[:, 2], 2)
+        # Vertical gate at yaw=0: lies in y=0 plane, x in [-1, 1], z in [z - h/2, z + h/2]
+        assert np.allclose(corners_world[:, 1], 0)
+        assert np.allclose(corners_world[:, 0], [-1, 1, 1, -1])
+        assert np.allclose(corners_world[:, 2], [3, 3, 1, 1])
 
 
 class TestGateSystem:
@@ -241,9 +249,9 @@ class TestGateSystem:
         ]
         system = GateSystemTorch(gates, num_envs=1, device="cuda")
 
-        # Pass through first gate
-        prev = torch.tensor([[0, 0, 1]], device="cuda", dtype=torch.float32)
-        curr = torch.tensor([[0, 0, 3]], device="cuda", dtype=torch.float32)
+        # Pass through first gate (yaw=0 has forward along +Y at gate height z=2)
+        prev = torch.tensor([[0, -1, 2]], device="cuda", dtype=torch.float32)
+        curr = torch.tensor([[0, 1, 2]], device="cuda", dtype=torch.float32)
 
         passed = system.check_pass_batch(curr, prev)
         assert passed[0].item() == True
@@ -303,8 +311,8 @@ class TestDroneRacingSimEnv:
         """Test environment step."""
         from rl_drones.sim import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight")
-        env.reset(seed=42)
+        env = DroneRacingSimEnv(num_envs=4, device="cuda", track="straight", seed=42)
+        env.reset()
 
         action = np.array([[0.5, 0.0, 0.0, 0.0]] * 4, dtype=np.float32)
         obs, rewards, terminated, truncated, info = env.step(action)
@@ -320,8 +328,8 @@ class TestDroneRacingSimEnv:
         """Test that observation matches expected 150D format."""
         from rl_drones.sim import DroneRacingSimEnv
 
-        env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight")
-        obs, _ = env.reset(seed=42)
+        env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight", seed=42)
+        obs, _ = env.reset()
         obs = obs[0]  # Get first env's observation
 
         # Check observation indices
@@ -367,8 +375,8 @@ class TestEnvThroughput:
         from rl_drones.sim import DroneRacingSimEnv
 
         num_envs = 256
-        env = DroneRacingSimEnv(num_envs=num_envs, device="cuda", track="oval")
-        env.reset(seed=42)
+        env = DroneRacingSimEnv(num_envs=num_envs, device="cuda", track="oval", seed=42)
+        env.reset()
 
         # Warmup
         actions = np.random.uniform(-1, 1, (num_envs, 4)).astype(np.float32)
@@ -419,8 +427,8 @@ class TestIntegration:
             LATENT_END,
         )
 
-        env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight")
-        obs, _ = env.reset(seed=42)
+        env = DroneRacingSimEnv(num_envs=1, device="cuda", track="straight", seed=42)
+        obs, _ = env.reset()
 
         # Check dimensions match expected layout
         assert POSE_END - POSE_START == 6

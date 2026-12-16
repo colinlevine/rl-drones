@@ -43,7 +43,7 @@ def parse_args() -> argparse.Namespace:
         "--checkpoint",
         type=str,
         default=RL_CHECKPOINT,
-        help="Path to RL policy checkpoint (without .zip extension)",
+        help="Path to RL policy checkpoint (.zip or without extension)",
     )
     parser.add_argument(
         "--episodes",
@@ -106,13 +106,13 @@ def main() -> int:
 
     # Load RL policy
     try:
-        from stable_baselines3 import PPO
+        from rl_drones.rl.custom_policy import load_ppo_checkpoint
     except ImportError:
         logger.error("stable-baselines3 not installed. Run: pip install stable-baselines3")
         return 1
 
     logger.info(f"Loading RL policy: {args.checkpoint}")
-    model = PPO.load(args.checkpoint, device=args.device)
+    model = load_ppo_checkpoint(args.checkpoint, device=args.device)
 
     # Create environment (GPU-batched, single env for eval)
     from rl_drones.sim import DroneRacingSimEnv
@@ -167,7 +167,16 @@ def main() -> int:
 
             episode_reward += reward
             episode_steps += 1
-            gates_passed = info.get("gates_passed", gates_passed)
+            done = terminated or truncated
+
+            if done and "_final_gates_passed" in info and len(info["_final_gates_passed"]) > 0:
+                gates_passed = int(info["_final_gates_passed"][0])
+            elif "gates_passed" in info:
+                gp = info["gates_passed"]
+                gates_passed = int(gp[0]) if hasattr(gp, "__getitem__") else int(gp)
+
+            if done and "_final_episode_rewards" in info and len(info["_final_episode_rewards"]) > 0:
+                episode_reward = float(info["_final_episode_rewards"][0])
 
             if args.render:
                 frame = env.render_monitor()
@@ -175,9 +184,8 @@ def main() -> int:
                     cv2.imshow("Eval Monitor", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
                     cv2.waitKey(1)
 
-            done = terminated or truncated
-
-        term_reason = info.get("episode", {}).get("termination_reason", "unknown")
+        default_term = "truncated" if truncated else "terminated"
+        term_reason = info.get("episode", {}).get("termination_reason") or default_term
         episode_stats.append({
             "reward": episode_reward,
             "steps": episode_steps,

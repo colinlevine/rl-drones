@@ -256,7 +256,7 @@ def main() -> int:
 
     # Import dependencies
     try:
-        from stable_baselines3 import PPO
+        from rl_drones.rl.custom_policy import load_ppo_checkpoint
     except ImportError:
         logger.error("stable-baselines3 not installed. Run: pip install stable-baselines3")
         return 1
@@ -277,7 +277,7 @@ def main() -> int:
 
     # Load model
     logger.info(f"Loading model from: {args.checkpoint}")
-    model = PPO.load(args.checkpoint, env=env, device=args.device)
+    model = load_ppo_checkpoint(args.checkpoint, env=env, device=args.device)
 
     # Apply torch.compile to policy if enabled
     if not args.no_compile and args.device == "cuda":

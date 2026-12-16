@@ -505,6 +505,7 @@ def main() -> int:
 
     from rl_drones.rl.env import DroneRacingEnv
     from rl_drones.rl import mHCActorCriticPolicy
+    from rl_drones.rl.custom_policy import load_ppo_checkpoint
 
     # Create environment
     logger.info("Creating environment...")
@@ -525,7 +526,7 @@ def main() -> int:
     # Create or load model
     if args.resume:
         logger.info(f"Resuming from: {args.resume}")
-        model = PPO.load(args.resume, env=env, device=args.device)
+        model = load_ppo_checkpoint(args.resume, env=env, device=args.device)
     else:
         logger.info("Creating new PPO model...")
         logger.info(f"  Learning rate: {args.learning_rate}")

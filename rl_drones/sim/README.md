@@ -41,13 +41,13 @@ This simulator replaces the DCL dependency for RL training with a fast, GPU-batc
 |                                     |                                       |
 |                                     v                                       |
 |  +---------------------------------------------------------------------+   |
-|  |  EXISTING: RacingRewardV2 (unchanged)                               |   |
+|  |  GPU-Batched Racing Reward (tuned from RacingRewardV2)              |   |
 |  |  -----------------------------------------------------------------  |   |
-|  |  * Progress: distance reduction to gate center                      |   |
-|  |  * Gate pass: sparse +20 bonus                                      |   |
-|  |  * Hinge: keep gate corners in simulated FOV                        |   |
-|  |  * Smoothness: ||a_t - a_{t-1}||^2                                  |   |
-|  |  * Crash: -100 collision penalty                                    |   |
+|  |  * Progress: 10x distance reduction to gate center                  |   |
+|  |  * Velocity: 0.5x velocity component toward gate                    |   |
+|  |  * Gate pass: sparse +50 bonus                                      |   |
+|  |  * Smoothness: -0.05 * ||a_t - a_{t-1}||^2                          |   |
+|  |  * Crash: -50 collision penalty                                     |   |
 |  +---------------------------------------------------------------------+   |
 |                                                                             |
 +-----------------------------------------------------------------------------+
@@ -346,14 +346,35 @@ def check_collision(drone_pos, gate, drone_radius=0.15):
 
 ## Track Types
 
+All track generators are implemented in `rl_drones/sim/gates.py` and selectable via the `track` argument in `DroneRacingSimEnv` or `--track` in `scripts/train_rl_sim.py`:
+
+| Track | Gates | Description |
+|-------|-------|-------------|
+| `circle` | 8 | Circular course with curves and elevation changes (default) |
+| `oval` | 4 | High-speed 4-gate oval loop |
+| `figure8` | 8 | Figure-8 course with opposing turns and elevation changes |
+| `split_s` | 6 | Split-S maneuver track inspired by Swift (with low 1.8m inverted gate) |
+| `drl` | 12 | DRL-style evaluation track (~120m with climb, dive, hairpin, and low-pass sections) |
+| `straight` | 5 | Straight-line course for testing and debugging |
+| `random` | Configurable | Procedurally generated gate layout (`random_track_gates`, default 5 in env / 7 in generator) |
+
 ### Predefined Tracks
 
 ```python
+# Circular track with curves and height changes (8 gates, default)
+env = DroneRacingSimEnv(num_envs=256, track="circle")
+
 # 4-gate oval
 env = DroneRacingSimEnv(num_envs=256, track="oval")
 
-# Circle track (curves and height changes, 8 gates)
-env = DroneRacingSimEnv(num_envs=256, track="circle")
+# Figure-8 track (8 gates)
+env = DroneRacingSimEnv(num_envs=256, track="figure8")
+
+# Split-S maneuver track (6 gates)
+env = DroneRacingSimEnv(num_envs=256, track="split_s")
+
+# DRL-style evaluation track (12 gates)
+env = DroneRacingSimEnv(num_envs=256, track="drl")
 
 # Straight line for testing (5 gates)
 env = DroneRacingSimEnv(num_envs=256, track="straight")
@@ -367,9 +388,18 @@ env = DroneRacingSimEnv(num_envs=256, track="random", random_track_gates=7)
 ```
 
 Random tracks ensure:
-- Minimum spacing between gates (5m default)
-- Height range 1.5-4.0m
-- Random orientations
+- Minimum spacing between gates (5.0m default)
+- Height range 1.8-4.0m
+- Random yaw orientations
+
+### Multi-Track Curriculum Training
+
+To train sequentially across multiple tracks (default order: `circle`, `figure8`, `split_s`, `oval`, `random`), use `scripts/train_multi_track.py`:
+
+```bash
+python scripts/train_multi_track.py
+python scripts/train_multi_track.py --tracks circle oval split_s --steps-per-track 100000000
+```
 
 ---
 
@@ -426,11 +456,10 @@ python scripts/train_rl_sim.py \
 | 4 | None | 0.95 | **Superhuman**: Full send |
 
 ```python
-# Manual control
-env.set_curriculum_stage(2)
-
-# Automatic (via SimCurriculumCallback in train_rl_sim.py)
-# Advances when success_rate > 0.8
+# Automatic stage tracking & stage checkpointing via SimCurriculumCallback
+# in scripts/train_rl_sim.py (advances when success_rate > 0.8).
+# Note: GPU-side velocity/hinge clamping in set_curriculum_stage() is
+# currently a no-op stub in SB3VecEnvWrapper.
 ```
 
 ---
@@ -461,8 +490,11 @@ python scripts/train_rl_sim.py
 ### With Options
 
 ```bash
-# 100M steps (~1.6 hrs on RTX 4070)
+# 100M steps (~33 min on RTX 4070)
 python scripts/train_rl_sim.py --timesteps 100000000
+
+# Multi-track sequential training (circle -> figure8 -> split_s -> oval -> random)
+python scripts/train_multi_track.py
 
 # With visual monitoring of env 0
 python scripts/train_rl_sim.py --monitor-env
@@ -483,7 +515,7 @@ python scripts/train_rl_sim.py --cpu --n-envs 8
 |--------|---------|-------------|
 | `--timesteps` | 1B | Total training steps |
 | `--n-envs` | 8192 | Parallel environments |
-| `--track` | circle | Track type |
+| `--track` | circle | Track type (`circle`, `oval`, `figure8`, `split_s`, `drl`, `straight`, `random`) |
 | `--learning-rate` | 3e-4 | PPO learning rate |
 | `--n-steps` | 128 | Steps per rollout (128 × 8192 = ~1M samples/update) |
 | `--batch-size` | 8192 | Minibatch size |
@@ -567,12 +599,13 @@ rl_drones/sim/
 +-- README.md        # This file
 
 scripts/
-+-- train_rl_sim.py  # PPO training with BC warm-start
-+-- eval_bc_sim.py   # Evaluate BC policy in sim
-+-- eval_rl_sim.py   # Evaluate RL policy in sim
++-- train_rl_sim.py      # PPO training with BC warm-start
++-- train_multi_track.py # Multi-track sequential curriculum training
++-- eval_bc_sim.py       # Evaluate BC policy in sim
++-- eval_rl_sim.py       # Evaluate RL policy in sim
 
 tests/
-+-- test_dynamics_torch.py  # GPU physics tests
++-- test_sim.py          # GPU physics, gate, env, and throughput tests
 ```
 
 ---
@@ -580,15 +613,15 @@ tests/
 ## Testing
 
 ```bash
-pytest tests/test_dynamics_torch.py -v
+pytest tests/test_sim.py -v
 ```
 
 Tests cover:
-- Quaternion operations equivalence
-- Physics step equivalence
-- Gate pass detection
-- Observation format
-- GPU throughput benchmarks
+- Module imports and GPU dynamics (thrust, gravity, quaternion normalization)
+- Quaternion utilities (rotation matrix, Euler roundtrip)
+- Gate geometry, batched gate pass detection, and track generation
+- Environment reset/step, 150D observation format, and SB3 wrapper
+- GPU throughput benchmark and observation compatibility with `rewards_v2`
 
 ---
 
@@ -615,7 +648,7 @@ env = DroneRacingSimEnv(
 
 2. **Domain Randomization**: Makes policy robust to dynamics variations (not yet implemented for GPU)
 
-3. **Test perception separately**: Run `live_perception.py` on target footage
+3. **Test perception separately**: Run `scripts/live_perception.py` on target footage
 
 4. **Validate in DCL**: Final testing before real hardware
 
@@ -671,13 +704,19 @@ class DroneRacingSimEnv:
         ground_height: float = 0.3,    # Ground collision threshold
         ceiling_height: float = 10.0,  # Ceiling collision threshold
         arena_radius: float = 50.0,    # Arena boundary
+        gate_reward: float = 50.0,     # Sparse gate pass bonus
+        crash_penalty: float = -50.0,  # Sparse crash penalty
+        progress_scale: float = 10.0,  # Potential-based progress weight
+        smooth_lambda: float = 0.05,   # Action smoothness penalty weight
+        velocity_scale: float = 0.5,   # Velocity-toward-gate weight
         seed: int = None,              # Random seed
     )
 
-    def reset(self, seed=None, options=None) -> tuple[np.ndarray, dict]
+    def reset(self, env_ids: Optional[torch.Tensor] = None) -> tuple[np.ndarray, dict]
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]
+    def enable_monitor_env(self, env_idx: int = 0) -> None
+    def render_monitor(self) -> Optional[np.ndarray]
     def close(self) -> None
-    def set_curriculum_stage(self, stage: int) -> None
 ```
 
 ### SB3VecEnvWrapper
@@ -701,14 +740,14 @@ model = PPO("MlpPolicy", vec_env)
 class QuadrotorDynamics:
     def __init__(
         self,
-        num_envs: int = 1,
+        num_envs: int = 256,
         device: str = "cuda",
         params: QuadrotorParams = None,
         dt: float = 0.01,           # Physics timestep
         control_dt: float = 0.02,   # Control timestep
     )
 
-    def reset(self, position=None, velocity=None, orientation=None, angular_velocity=None)
+    def reset(self, env_ids=None, position=None, velocity=None, orientation=None, angular_velocity=None)
     def step(self, actions: torch.Tensor)
 ```
 
@@ -716,11 +755,12 @@ class QuadrotorDynamics:
 
 ```python
 class Gate:
-    position: np.ndarray    # [3] world position
-    yaw: float              # Orientation
-    width: float = 1.5      # Opening width
-    height: float = 1.5     # Opening height
-    thickness: float = 0.3  # Collision zone depth
+    position: np.ndarray       # [3] world position
+    yaw: float                 # Orientation
+    width: float = 1.5         # Opening width
+    height: float = 1.5        # Opening height
+    thickness: float = 0.3     # Collision zone depth
+    frame_width: float = 0.15  # Frame bar width
 
     def world_to_gate(self, point: np.ndarray) -> np.ndarray
     def gate_to_world(self, point: np.ndarray) -> np.ndarray
@@ -731,12 +771,12 @@ class Gate:
 
 ```python
 class GateSystem:
-    def __init__(self, gates: list[Gate], num_envs: int, device: str)
+    def __init__(self, gates: list[Gate], num_envs: int = 256, device: str = "cuda")
 
-    def reset(self, env_indices: torch.Tensor = None)
-    def check_pass_batch(self, current: torch.Tensor, prev: torch.Tensor) -> torch.Tensor
-    def check_collision_batch(self, position: torch.Tensor, drone_radius: float) -> torch.Tensor
-    def get_relative_pose_batch(self, position: torch.Tensor, orientation: torch.Tensor) -> torch.Tensor
+    def reset(self, env_ids: Optional[torch.Tensor] = None)
+    def check_pass_batch(self, current_pos: torch.Tensor, prev_pos: torch.Tensor) -> torch.Tensor
+    def check_collision_batch(self, pos: torch.Tensor, drone_radius: float = 0.15) -> torch.Tensor
+    def get_relative_pose_batch(self, drone_pos: torch.Tensor, drone_orientation: torch.Tensor) -> torch.Tensor
 ```
 
 ---
@@ -755,9 +795,9 @@ The sim outputs the same 150D observation format as `PerceptionObsBuilderV2`. At
 
 BC is trained on real TII piloted flight data (camera -> perception -> action). The BC weights initialize the RL policy. RL then fine-tunes in the sim. Same `mHCPolicyNetwork` architecture throughout.
 
-### Why keep RacingRewardV2 unchanged?
+### How does the simulator reward relate to RacingRewardV2?
 
-The reward function is already designed to beat MonoRace. The sim provides the data it needs (pose, corners, velocity, crash flag). No reward engineering needed.
+The GPU simulator computes a vectorized inline version of the racing reward (`+50` gate pass, `10x` progress, `0.5x` velocity toward gate, `-50` crash, `-0.05` action smoothness) tuned for fast gate-navigation convergence on GPU without CPU round-trips. All reward weights are configurable via CLI flags in `scripts/train_rl_sim.py`.
 
 ### What's the action convention?
 

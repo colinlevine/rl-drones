@@ -228,7 +228,7 @@ Use this if the drone behaves unexpectedly or you need to regain manual control.
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
-│                      DCLEnv (Gymnasium)                      │
+│                  DroneRacingEnv (Gymnasium)                  │
 │  ┌─────────────┐  ┌──────────────┐  ┌─────────────────────┐ │
 │  │ ObsBuilder  │  │ RewardCalc   │  │ TerminalConditions  │ │
 │  │ (screen+    │  │ (gate prog,  │  │ (crash, timeout)    │ │
@@ -292,14 +292,21 @@ Use this if the drone behaves unexpectedly or you need to regain manual control.
 
 ## Files
 
+All modules live under `rl_drones/rl/`:
+
 | File | Description |
 |------|-------------|
-| `env.py` | Main Gymnasium environment |
-| `obs_builders.py` | Observation construction (screen + pose) |
-| `reward_functions.py` | Reward calculation |
-| `terminal_conditions.py` | Episode termination logic |
-| `actions.py` | Virtual gamepad handler |
-| `state_setters.py` | Episode reset mechanism |
+| `rl_drones/rl/env.py` | Main Gymnasium environment (`DroneRacingEnv`, `make_env`, `make_env_v2`) |
+| `rl_drones/rl/obs_builders.py` | V1 observation builder (2080D stacked screen + pose) |
+| `rl_drones/rl/obs_builders_v2.py` | V2 observation builder (150D hybrid state + corner caching) |
+| `rl_drones/rl/rewards.py` | V1 reward calculation (`RacingReward`) |
+| `rl_drones/rl/rewards_v2.py` | V2 SOTA reward calculation (`RacingRewardV2`: hinge, progress, smoothness, curriculum) |
+| `rl_drones/rl/terminal_conditions.py` | Episode termination logic (`EndCondition`) |
+| `rl_drones/rl/actions.py` | Virtual gamepad handler (`LinuxGamepadHandler`) |
+| `rl_drones/rl/state_setters.py` | Episode reset mechanism (`DCLResetter`) |
+| `rl_drones/rl/mhc_policy.py` | mHC policy and value networks (`mHCPolicyNetwork`, `mHCValueNetwork`, Sinkhorn-Knopp) |
+| `rl_drones/rl/bc_policy.py` | Behavioral cloning mHC policy wrapper (`BCPolicy`, `load_bc_policy`) |
+| `rl_drones/rl/custom_policy.py` | SB3-compatible `mHCActorCriticPolicy` wrapper and `load_ppo_checkpoint()` helper |
 
 ## Scripts
 
